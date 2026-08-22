@@ -73,37 +73,97 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(h);
 }
 
+/// Incremental SHA-256, so large inputs can be hashed in chunks without a heap.
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total: u64,
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = need.min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                sha256_compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            sha256_compress(&mut self.state, &block);
+            data = &data[64..];
+        }
+        self.buf[..data.len()].copy_from_slice(data);
+        self.buf_len = data.len();
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total.wrapping_mul(8);
+        let rem = self.buf_len;
+        let mut block = self.buf;
+        block[rem] = 0x80;
+        for b in block.iter_mut().skip(rem + 1) {
+            *b = 0;
+        }
+        if rem >= 56 {
+            sha256_compress(&mut self.state, &block);
+            block = [0u8; 64];
+        }
+        block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress(&mut self.state, &block);
+
+        let mut out = [0u8; 32];
+        for (j, word) in self.state.iter().enumerate() {
+            out[j * 4..j * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
 
-    let mut i = 0;
-    let mut block = [0u8; 64];
-    while i + 64 <= data.len() {
-        block.copy_from_slice(&data[i..i + 64]);
-        sha256_compress(&mut state, &block);
-        i += 64;
+/// XORs `data` in place with a keystream `SHA256(key || counter)`, matching the
+/// protector's payload cipher (VI-A bootstrap secret).
+pub fn keystream_xor(key: &[u8; 32], data: &mut [u8]) {
+    let mut ctr: u64 = 0;
+    let mut off = 0;
+    while off < data.len() {
+        let mut seed = [0u8; 40];
+        seed[..32].copy_from_slice(key);
+        seed[32..40].copy_from_slice(&ctr.to_le_bytes());
+        let ks = sha256(&seed);
+        let n = (data.len() - off).min(32);
+        for j in 0..n {
+            data[off + j] ^= ks[j];
+        }
+        off += n;
+        ctr += 1;
     }
-
-    let rem = data.len() - i;
-    block = [0u8; 64];
-    block[..rem].copy_from_slice(&data[i..]);
-    block[rem] = 0x80;
-    if rem >= 56 {
-        sha256_compress(&mut state, &block);
-        block = [0u8; 64];
-    }
-    block[56..64].copy_from_slice(&bit_len.to_be_bytes());
-    sha256_compress(&mut state, &block);
-
-    let mut out = [0u8; 32];
-    for (j, word) in state.iter().enumerate() {
-        out[j * 4..j * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
 }
 
 pub fn base64_decode(input: &[u8], out: &mut [u8]) -> Option<usize> {
