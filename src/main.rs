@@ -15,7 +15,6 @@ use rsa::traits::PublicKeyParts;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 
 use license::License;
-use payload::Payload;
 
 #[derive(Parser)]
 #[command(name = "elfheim", version, about = "Protetor de binarios ELF (DRM)")]
@@ -89,13 +88,12 @@ fn protect(args: ProtectArgs) -> Result<(), Box<dyn Error>> {
     let binary = std::fs::read(&args.input)?;
     let public_key = load_public_key(&args.public_key)?;
     let license = read_license_token(&args.license)?;
-    let payload = Payload {
-        modulus: public_key.n().to_bytes_be(),
-        exponent: public_key.e().to_bytes_be(),
-        license: license.into_bytes(),
-    }
-    .serialize();
-    let protected = loader::protect_binary(binary, &payload)?;
+    let protected = loader::protect_binary(
+        binary,
+        &public_key.n().to_bytes_be(),
+        &public_key.e().to_bytes_be(),
+        license.as_bytes(),
+    )?;
     std::fs::write(&args.output, &protected.data)?;
     std::fs::set_permissions(&args.output, std::fs::Permissions::from_mode(0o755))?;
     eprintln!("protected binary written in {}", args.output.display());
