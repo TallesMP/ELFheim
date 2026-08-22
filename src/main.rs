@@ -1,14 +1,17 @@
 mod elf;
 mod license;
+mod loader;
 mod payload;
 
 use std::error::Error;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
-use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey};
+use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
+use rsa::traits::PublicKeyParts;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 
 use license::License;
@@ -84,19 +87,25 @@ fn gen_license(args: GenLicenseArgs) -> Result<(), Box<dyn Error>> {
 
 fn protect(args: ProtectArgs) -> Result<(), Box<dyn Error>> {
     let binary = std::fs::read(&args.input)?;
-    let public_key = load_public_key_der(&args.public_key)?;
+    let public_key = load_public_key(&args.public_key)?;
     let license = read_license_token(&args.license)?;
     let payload = Payload {
-        public_key,
+        modulus: public_key.n().to_bytes_be(),
+        exponent: public_key.e().to_bytes_be(),
         license: license.into_bytes(),
     }
     .serialize();
-    let injection = elf::inject_note_as_load(binary, &payload)?;
-    std::fs::write(&args.output, &injection.data)?;
+    let protected = loader::protect_binary(binary, &payload)?;
+    std::fs::write(&args.output, &protected.data)?;
+    std::fs::set_permissions(&args.output, std::fs::Permissions::from_mode(0o755))?;
     eprintln!("protected binary written in {}", args.output.display());
     eprintln!(
-        "injected {} bytes at vaddr {:#x} (file offset {:#x})",
-        injection.len, injection.vaddr, injection.offset
+        "loader entry {:#x}, payload at {:#x}, segment {:#x}..{:#x} ({} bytes)",
+        protected.entry,
+        protected.payload_vaddr,
+        protected.segment_vaddr,
+        protected.segment_vaddr + protected.segment_len,
+        protected.segment_len,
     );
     Ok(())
 }
@@ -112,13 +121,11 @@ fn load_private_key(path: &Path) -> Result<RsaPrivateKey, Box<dyn Error>> {
         .map_err(|err| format!("invalid RSA key: {err}").into())
 }
 
-fn load_public_key_der(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
+fn load_public_key(path: &Path) -> Result<RsaPublicKey, Box<dyn Error>> {
     let pem = std::fs::read_to_string(path)?;
-    let key = RsaPublicKey::from_public_key_pem(&pem)
+    RsaPublicKey::from_public_key_pem(&pem)
         .or_else(|_| RsaPublicKey::from_pkcs1_pem(&pem))
-        .map_err(|err| format!("invalid RSA public key: {err}"))?;
-    let der = key.to_public_key_der()?;
-    Ok(der.as_bytes().to_vec())
+        .map_err(|err| format!("invalid RSA public key: {err}").into())
 }
 
 fn read_license_token(path: &Path) -> Result<String, Box<dyn Error>> {
