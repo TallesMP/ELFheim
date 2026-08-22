@@ -1,30 +1,48 @@
 #![no_std]
 #![no_main]
 
-//! ELFheim loader stub: new entry point that validates the embedded license
-//! against the developer's public key, then jumps to the original entry (or
-//! exits silently). Freestanding: no libc, direct syscalls.
+//! ELFheim loader stub and new entry point. Recovers the runtime secret, derives
+//! the payload key from itself via `/proc/self/exe`, decrypts the payload, runs
+//! anti-debug, self-hash and breakpoint checks, validates the embedded license,
+//! then jumps to the original entry (or terminates silently). Freestanding: no
+//! libc, direct syscalls.
 
+mod antidebug;
 mod crypto;
+mod integrity;
 mod mem;
+mod obfstr;
+mod response;
+mod sys;
 
 use core::panic::PanicInfo;
 
-use crypto::{base64_decode, rsa_pkcs1v15_verify, sha256, RSA_BYTES};
-
-/// Silent-termination code on invalid license (distinct from success for tests).
-const SILENT_EXIT_CODE: i32 = 42;
+use crypto::{base64_decode, rsa_pkcs1v15_verify, sha256, Sha256, RSA_BYTES};
+use obfstr::{dec, enc};
 
 /// Sentinels the protector overwrites (must match `SENTINELS` in `src/loader.rs`),
-/// relative to the injected image base: [0] delta to original entry, [1] offset
-/// to payload, [2] this array's own offset (to recover base from its RIP address).
+/// all relative to the injected image base:
+///   [0] delta to original entry     [1] offset to payload   [2] this array offset
+///   [3] runtime secret x1           [4] bytes of self to hash for the key
+///   [5] payload length              [6] code region offset  [7] code region length
+///   [8] expected 0xCC count in code
 #[no_mangle]
 #[used]
-static PATCH: [u64; 3] = [
+static PATCH: [u64; 9] = [
     0xE1F0_0D01_C0DE_5A01,
     0xE1F0_0D02_C0DE_5A02,
     0xE1F0_0D03_C0DE_5A03,
+    0xE1F0_0D04_C0DE_5A04,
+    0xE1F0_0D05_C0DE_5A05,
+    0xE1F0_0D06_C0DE_5A06,
+    0xE1F0_0D07_C0DE_5A07,
+    0xE1F0_0D08_C0DE_5A08,
+    0xE1F0_0D09_C0DE_5A09,
 ];
+
+/// `/proc/self/exe`, obfuscated; read to derive the payload key and to bind the
+/// key to the on-disk image (any tamper corrupts it).
+static EXE_PATH: [u8; 15] = enc(b"/proc/self/exe\0");
 
 // Entry trampoline: preserve initial rsp/rdx, validate, then jmp to the entry
 // returned in rax (validator never returns on failure).
@@ -44,21 +62,90 @@ core::arch::global_asm!(
 extern "C" fn stub_validate() -> usize {
     unsafe {
         let patch_addr = core::ptr::addr_of!(PATCH) as usize;
-        let patch_off = core::ptr::read_volatile(core::ptr::addr_of!(PATCH[2])) as usize;
+        let patch_off = patch(2) as usize;
         let base = patch_addr.wrapping_sub(patch_off);
 
         apply_relocs(base); // before touching any relocated global
 
-        let delta_entry = core::ptr::read_volatile(core::ptr::addr_of!(PATCH[0])) as i64;
-        let delta_payload = core::ptr::read_volatile(core::ptr::addr_of!(PATCH[1])) as i64;
-        let orig_entry = base.wrapping_add(delta_entry as usize);
-        let payload = base.wrapping_add(delta_payload as usize) as *const u8;
-
-        if !validate(payload) {
-            sys_exit_group(SILENT_EXIT_CODE);
+        if antidebug::detected() {
+            response::terminate();
         }
-        orig_entry
+
+        let x1 = patch(3);
+        let key_bytes = patch(4) as usize;
+        let payload_off = patch(1) as usize;
+        let payload_len = patch(5) as usize;
+        let text_off = patch(6) as usize;
+        let text_len = patch(7) as usize;
+        let cc_count = patch(8);
+
+        // VI-A: derive the key from x1 and the on-disk image, then decrypt.
+        let payload = base.wrapping_add(payload_off) as *mut u8;
+        let key = derive_key(x1, key_bytes);
+        crypto::keystream_xor(&key, core::slice::from_raw_parts_mut(payload, payload_len));
+
+        let p = match parse(payload, payload_len) {
+            Some(p) => p,
+            None => response::terminate(),
+        };
+
+        // VI-B / VI-C: integrity of the security code. The PATCH slots are
+        // excluded from both checks (see integrity.rs).
+        let patch_len = core::mem::size_of::<[u64; 9]>();
+        if !integrity::self_hash_ok(
+            base, text_off, text_len, patch_off, patch_len, x1, p.drm_mod(), p.drm_exp(), p.h1(),
+        ) {
+            response::terminate();
+        }
+        if !integrity::breakpoints_ok(base, text_off, text_len, patch_off, patch_len, cc_count) {
+            response::terminate();
+        }
+
+        // Section IV: license.
+        if !verify_license(p.dev_mod(), p.dev_exp(), p.license()) {
+            response::terminate();
+        }
+
+        base.wrapping_add(patch(0) as usize)
     }
+}
+
+/// Reads `PATCH[i]` without letting the compiler assume the sentinel value.
+unsafe fn patch(i: usize) -> u64 {
+    core::ptr::read_volatile(core::ptr::addr_of!(PATCH[i]))
+}
+
+/// Derives the payload key: `SHA256(x1 || SHA256(/proc/self/exe[0..n]))`. Reading
+/// the running image binds the key to it: any modification corrupts the key and
+/// the payload fails to decrypt.
+unsafe fn derive_key(x1: u64, n: usize) -> [u8; 32] {
+    let mut path = [0u8; 15];
+    dec(&EXE_PATH, &mut path);
+    let fd = sys::openat(path.as_ptr());
+    if fd < 0 {
+        response::terminate();
+    }
+    let fd = fd as i32;
+
+    let mut buf = [0u8; 4096];
+    let want = n.min(buf.len());
+    let mut got = 0;
+    while got < want {
+        let r = sys::read(fd, buf.as_mut_ptr().add(got), want - got);
+        if r <= 0 {
+            break;
+        }
+        got += r as usize;
+    }
+    sys::close(fd);
+
+    let head = sha256(&buf[..got]);
+    let mut seed = [0u8; 40];
+    seed[..8].copy_from_slice(&x1.to_le_bytes());
+    seed[8..40].copy_from_slice(&head);
+    let mut h = Sha256::new();
+    h.update(&seed);
+    h.finalize()
 }
 
 /// Self-relocation: applies the stub's own `R_X86_64_RELATIVE` entries against
@@ -136,38 +223,84 @@ unsafe fn rd64(addr: usize) -> u64 {
     core::ptr::read_unaligned(addr as *const u64)
 }
 
-/// Parses the injected payload (layout in `src/payload.rs`) and verifies it.
-unsafe fn validate(payload: *const u8) -> bool {
+/// The six length-prefixed fields of the decrypted payload (layout in
+/// `src/payload.rs`): developer key, license, protector key, and integrity sig.
+struct Parsed {
+    dev_mod: (*const u8, usize),
+    dev_exp: (*const u8, usize),
+    license: (*const u8, usize),
+    drm_mod: (*const u8, usize),
+    drm_exp: (*const u8, usize),
+    h1: (*const u8, usize),
+}
+
+impl Parsed {
+    unsafe fn dev_mod(&self) -> &[u8] {
+        core::slice::from_raw_parts(self.dev_mod.0, self.dev_mod.1)
+    }
+    unsafe fn dev_exp(&self) -> &[u8] {
+        core::slice::from_raw_parts(self.dev_exp.0, self.dev_exp.1)
+    }
+    unsafe fn license(&self) -> &[u8] {
+        core::slice::from_raw_parts(self.license.0, self.license.1)
+    }
+    unsafe fn drm_mod(&self) -> &[u8] {
+        core::slice::from_raw_parts(self.drm_mod.0, self.drm_mod.1)
+    }
+    unsafe fn drm_exp(&self) -> &[u8] {
+        core::slice::from_raw_parts(self.drm_exp.0, self.drm_exp.1)
+    }
+    unsafe fn h1(&self) -> &[u8] {
+        core::slice::from_raw_parts(self.h1.0, self.h1.1)
+    }
+}
+
+/// Parses the decrypted payload; returns `None` on any bounds or magic mismatch
+/// (which is what a wrong decryption key produces).
+unsafe fn parse(payload: *const u8, len: usize) -> Option<Parsed> {
+    if len < 10 {
+        return None;
+    }
     let magic = core::slice::from_raw_parts(payload, 8);
     if magic != b"ELFHDATA" {
-        return false;
+        return None;
     }
 
-    let mut off = 10; // skip magic (8) + version (2)
-    let n_len = rd_u32(payload, off) as usize;
-    off += 4;
-    if n_len != RSA_BYTES {
-        return false;
-    }
-    let modulus = core::slice::from_raw_parts(payload.add(off), n_len);
-    off += n_len;
+    let mut off = 10; // magic (8) + version (2)
+    let mut field = || -> Option<(*const u8, usize)> {
+        if off + 4 > len {
+            return None;
+        }
+        let l = unsafe { rd_u32(payload, off) } as usize;
+        off += 4;
+        if off + l > len {
+            return None;
+        }
+        let ptr = unsafe { payload.add(off) };
+        off += l;
+        Some((ptr, l))
+    };
 
-    let e_len = rd_u32(payload, off) as usize;
-    off += 4;
-    if e_len > RSA_BYTES {
-        return false;
-    }
-    let exponent = core::slice::from_raw_parts(payload.add(off), e_len);
-    off += e_len;
+    let dev_mod = field()?;
+    let dev_exp = field()?;
+    let license = field()?;
+    let drm_mod = field()?;
+    let drm_exp = field()?;
+    let h1 = field()?;
 
-    let l_len = rd_u32(payload, off) as usize;
-    off += 4;
-    if l_len > 4096 {
-        return false;
+    if dev_mod.1 != RSA_BYTES || dev_exp.1 > RSA_BYTES || drm_mod.1 != RSA_BYTES || h1.1 != RSA_BYTES
+    {
+        return None;
     }
-    let license = core::slice::from_raw_parts(payload.add(off), l_len);
 
-    verify_license(modulus, exponent, license)
+    Some(Parsed {
+        dev_mod,
+        dev_exp,
+        license,
+        drm_mod,
+        drm_exp,
+        h1,
+    })
 }
 
 /// Verifies the signature and expiration of a Base64 license token.
@@ -196,7 +329,7 @@ fn verify_license(modulus: &[u8], exponent: &[u8], license: &[u8]) -> bool {
     let mut buf = [0u8; 8];
     buf.copy_from_slice(&metadata[26..34]);
     let expires_at = i64::from_le_bytes(buf);
-    if sys_time() > expires_at {
+    if sys::time() > expires_at {
         return false;
     }
 
@@ -208,31 +341,7 @@ unsafe fn rd_u32(p: *const u8, off: usize) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
-unsafe fn sys_exit_group(code: i32) -> ! {
-    core::arch::asm!(
-        "syscall",
-        in("rax") 231usize,
-        in("rdi") code as usize,
-        options(noreturn, nostack),
-    );
-}
-
-fn sys_time() -> i64 {
-    let seconds: usize;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inout("rax") 201usize => seconds,
-            in("rdi") 0usize,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    seconds as i64
-}
-
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
-    unsafe { sys_exit_group(SILENT_EXIT_CODE) }
+    response::terminate()
 }
