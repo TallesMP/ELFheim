@@ -13,7 +13,9 @@ static STATUS_PATH: [u8; 18] = enc(b"/proc/self/status\0");
 static TRACER_TAG: [u8; 10] = enc(b"TracerPid:");
 
 pub fn detected() -> bool {
-    ptrace_self() || tracer_pid_nonzero() || single_stepped()
+    // TracerPid before auto-ptrace: a successful TRACEME installs the parent as
+    // our tracer, which would then trip the TracerPid check.
+    tracer_pid_nonzero() || ptrace_self() || single_stepped()
 }
 
 /// A process may have only one tracer; TRACEME fails if a debugger is attached.
@@ -80,7 +82,7 @@ fn single_stepped() -> bool {
         }
         trial += 1;
     }
-    best > RDTSC_THRESHOLD
+    best > crate::obf::hide(RDTSC_THRESHOLD)
 }
 
 fn rdtsc() -> u64 {

@@ -11,6 +11,7 @@ mod antidebug;
 mod crypto;
 mod integrity;
 mod mem;
+mod obf;
 mod obfstr;
 mod response;
 mod sys;
@@ -44,6 +45,9 @@ static PATCH: [u64; 9] = [
 /// key to the on-disk image (any tamper corrupts it).
 static EXE_PATH: [u8; 15] = enc(b"/proc/self/exe\0");
 
+/// Payload magic, obfuscated so the literal does not reveal the payload format.
+static MAGIC: [u8; 8] = enc(b"ELFHDATA");
+
 // Entry trampoline: preserve initial rsp/rdx, validate, then jmp to the entry
 // returned in rax (validator never returns on failure).
 core::arch::global_asm!(
@@ -58,55 +62,102 @@ core::arch::global_asm!(
     "  jmp rax",
 );
 
+/// The validation sequence, control-flow flattened (VII-B): the linear chain of
+/// checks is driven by an opaque dispatcher state so the real order is not
+/// recoverable from the CFG. Opaque predicates and decoys (VII-B/VII-C) are
+/// interleaved. The behaviour is identical to the straight-line version: any
+/// failed check terminates; success returns the original entry.
 #[no_mangle]
 extern "C" fn stub_validate() -> usize {
     unsafe {
-        let patch_addr = core::ptr::addr_of!(PATCH) as usize;
         let patch_off = patch(2) as usize;
-        let base = patch_addr.wrapping_sub(patch_off);
-
-        apply_relocs(base); // before touching any relocated global
-
-        if antidebug::detected() {
-            response::terminate();
-        }
-
-        let x1 = patch(3);
-        let key_bytes = patch(4) as usize;
-        let payload_off = patch(1) as usize;
-        let payload_len = patch(5) as usize;
-        let text_off = patch(6) as usize;
-        let text_len = patch(7) as usize;
-        let cc_count = patch(8);
-
-        // VI-A: derive the key from x1 and the on-disk image, then decrypt.
-        let payload = base.wrapping_add(payload_off) as *mut u8;
-        let key = derive_key(x1, key_bytes);
-        crypto::keystream_xor(&key, core::slice::from_raw_parts_mut(payload, payload_len));
-
-        let p = match parse(payload, payload_len) {
-            Some(p) => p,
-            None => response::terminate(),
-        };
-
-        // VI-B / VI-C: integrity of the security code. The PATCH slots are
-        // excluded from both checks (see integrity.rs).
+        let base = (core::ptr::addr_of!(PATCH) as usize).wrapping_sub(patch_off);
         let patch_len = core::mem::size_of::<[u64; 9]>();
-        if !integrity::self_hash_ok(
-            base, text_off, text_len, patch_off, patch_len, x1, p.drm_mod(), p.drm_exp(), p.h1(),
-        ) {
-            response::terminate();
-        }
-        if !integrity::breakpoints_ok(base, text_off, text_len, patch_off, patch_len, cc_count) {
-            response::terminate();
-        }
 
-        // Section IV: license.
-        if !verify_license(p.dev_mod(), p.dev_exp(), p.license()) {
-            response::terminate();
-        }
+        let mut x1 = 0u64;
+        let mut key_bytes = 0usize;
+        let mut payload_off = 0usize;
+        let mut payload_len = 0usize;
+        let mut text_off = 0usize;
+        let mut text_len = 0usize;
+        let mut cc_count = 0u64;
+        let mut parsed: Option<Parsed> = None;
 
-        base.wrapping_add(patch(0) as usize)
+        let entry;
+        let mut st = obf::next(0xA1);
+        loop {
+            st = match st {
+                // Relocate before touching any relocated global.
+                0xA1 => {
+                    apply_relocs(base);
+                    obf::next(0x3C)
+                }
+                // VI-C: anti-debug.
+                0x3C => {
+                    if antidebug::detected() {
+                        response::terminate();
+                    }
+                    obf::next(0x77)
+                }
+                // Load the runtime placeholders.
+                0x77 => {
+                    x1 = patch(3);
+                    key_bytes = patch(4) as usize;
+                    payload_off = patch(1) as usize;
+                    payload_len = patch(5) as usize;
+                    text_off = patch(6) as usize;
+                    text_len = patch(7) as usize;
+                    cc_count = patch(8);
+                    obf::next(0x12)
+                }
+                // VI-A: derive the key from x1 and the on-disk image, then decrypt.
+                0x12 => {
+                    let payload = base.wrapping_add(payload_off) as *mut u8;
+                    let key = derive_key(x1, key_bytes);
+                    crypto::keystream_xor(&key, core::slice::from_raw_parts_mut(payload, payload_len));
+                    if obf::opaque_false() && obf::decoy_magic(payload, payload_len) {
+                        response::terminate();
+                    }
+                    parsed = parse(payload, payload_len);
+                    if parsed.is_none() {
+                        response::terminate();
+                    }
+                    obf::next(0x5B)
+                }
+                // VI-B / VI-C: integrity of the security code (PATCH excluded).
+                0x5B => {
+                    let p = parsed.unwrap_unchecked();
+                    let ok = integrity::self_hash_ok(
+                        base, text_off, text_len, patch_off, patch_len, x1,
+                        p.drm_mod(), p.drm_exp(), p.h1(),
+                    );
+                    if !(ok && obf::opaque_true()) {
+                        response::terminate();
+                    }
+                    if obf::opaque_false() {
+                        core::hint::black_box(obf::decoy_sum(base, text_len));
+                    }
+                    if !integrity::breakpoints_ok(base, text_off, text_len, patch_off, patch_len, cc_count) {
+                        response::terminate();
+                    }
+                    obf::next(0x2E)
+                }
+                // Section IV: license.
+                0x2E => {
+                    let p = parsed.unwrap_unchecked();
+                    if !verify_license(p.dev_mod(), p.dev_exp(), p.license()) {
+                        response::terminate();
+                    }
+                    obf::next(0xFF)
+                }
+                // Terminal: hand control to the original entry.
+                _ => {
+                    entry = base.wrapping_add(patch(0) as usize);
+                    break;
+                }
+            };
+        }
+        entry
     }
 }
 
@@ -225,6 +276,7 @@ unsafe fn rd64(addr: usize) -> u64 {
 
 /// The six length-prefixed fields of the decrypted payload (layout in
 /// `src/payload.rs`): developer key, license, protector key, and integrity sig.
+#[derive(Clone, Copy)]
 struct Parsed {
     dev_mod: (*const u8, usize),
     dev_exp: (*const u8, usize),
@@ -261,8 +313,9 @@ unsafe fn parse(payload: *const u8, len: usize) -> Option<Parsed> {
     if len < 10 {
         return None;
     }
-    let magic = core::slice::from_raw_parts(payload, 8);
-    if magic != b"ELFHDATA" {
+    let mut magic = [0u8; 8];
+    dec(&MAGIC, &mut magic);
+    if core::slice::from_raw_parts(payload, 8) != magic {
         return None;
     }
 

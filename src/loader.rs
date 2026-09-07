@@ -1,9 +1,10 @@
 //! Injects the loader stub and the data payload into a protected binary:
 //! flattens the stub's image, computes the integrity signature and runtime
-//! secret, patches the stub's runtime placeholders, appends the (encrypted)
-//! payload, injects the blob as one RWX segment, and redirects `e_entry`. At
-//! runtime the stub self-relocates, derives the key, decrypts the payload,
-//! checks integrity, validates the license, and jumps to the original entry.
+//! secret, patches the stub's runtime placeholders, scrubs the stub's dead
+//! compiler strings (Section VII-F), appends the (encrypted) payload, injects the
+//! blob as one RWX segment, and redirects `e_entry`. At runtime the stub
+//! self-relocates, derives the key, decrypts the payload, checks integrity,
+//! validates the license, and jumps to the original entry.
 
 use std::error::Error;
 
@@ -46,12 +47,16 @@ pub struct Protected {
 }
 
 /// The stub's loadable image flattened to a single span placeable at any base,
-/// plus the offsets of its entry point and its executable code region.
+/// plus the offsets of its entry point, its executable code region, and its
+/// writable region (excluded from the string scrub, which must not touch
+/// relocation targets).
 struct StubImage {
     image: Vec<u8>,
     entry_off: u64,
     text_off: u64,
     text_len: u64,
+    data_off: u64,
+    data_len: u64,
 }
 
 fn flatten_stub() -> StubImage {
@@ -63,6 +68,8 @@ fn flatten_stub() -> StubImage {
     let mut min_vaddr = u64::MAX;
     let mut max_vaddr = 0u64;
     let mut text = None;
+    let mut w_lo = u64::MAX;
+    let mut w_hi = 0u64;
     for i in 0..phnum {
         let ph = phoff + i * phentsize;
         if elf::read_u32(d, ph + elf::P_TYPE) != elf::PT_LOAD {
@@ -76,9 +83,18 @@ fn flatten_stub() -> StubImage {
         if flags & elf::PF_X != 0 && flags & elf::PF_W == 0 {
             text = Some((vaddr, elf::read_u64(d, ph + elf::P_FILESZ)));
         }
+        if flags & elf::PF_W != 0 {
+            w_lo = w_lo.min(vaddr);
+            w_hi = w_hi.max(vaddr + memsz);
+        }
     }
     assert!(min_vaddr != u64::MAX, "stub has no PT_LOAD segment");
     let (text_vaddr, text_len) = text.expect("stub has no executable code segment");
+    let (data_off, data_len) = if w_lo == u64::MAX {
+        (0, 0)
+    } else {
+        (w_lo - min_vaddr, w_hi - w_lo)
+    };
 
     let mut image = vec![0u8; (max_vaddr - min_vaddr) as usize];
     for i in 0..phnum {
@@ -98,6 +114,8 @@ fn flatten_stub() -> StubImage {
         entry_off: elf::read_entry(d) - min_vaddr,
         text_off: text_vaddr - min_vaddr,
         text_len,
+        data_off,
+        data_len,
     }
 }
 
@@ -138,6 +156,50 @@ fn keystream_xor(key: &[u8; 32], data: &mut [u8]) {
         }
         off += n;
         ctr += 1;
+    }
+}
+
+/// Scrambles compiler-embedded panic strings (crate paths, arithmetic messages,
+/// source file names) in the injected image (article Section VII-F, applied at
+/// the binary level). They are dead data — the stub's panic handler ignores them
+/// — but reveal the protection logic to `strings`/static analysis. Only printable
+/// runs of length >= 6 containing a known giveaway are touched, and never the
+/// executable code, the writable (relocated) region, or the PATCH slots, so live
+/// constants and relocations are preserved.
+fn scrub_strings(image: &mut [u8], code: (u64, u64), data: (u64, u64), patch: (u64, u64), x1b: &[u8; 8]) {
+    const NEEDLES: [&[u8]; 22] = [
+        b".cargo", b"/home/", b"src/", b".rs", b"index out of bounds", b"slice",
+        b"range ", b"modular", b"multiplication", b"divisor", b"shift", b"bounds",
+        b"length", b"does not match", b"should exist", b"mismatch", b"panicked",
+        b"assertion", b"overflow", b"capacity", b"unreachable", b"attempt to",
+    ];
+    let printable = |b: u8| (0x20..0x7f).contains(&b);
+    let overlaps = |s: usize, e: usize, r: (u64, u64)| (s as u64) < r.0 + r.1 && r.0 < e as u64;
+
+    let mut i = 0;
+    while i < image.len() {
+        if !printable(image[i]) {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < image.len() && printable(image[i]) {
+            i += 1;
+        }
+        let e = i;
+        if e - s < 6 || overlaps(s, e, code) || overlaps(s, e, data) || overlaps(s, e, patch) {
+            continue;
+        }
+        let run = &image[s..e];
+        let has_needle = NEEDLES.iter().any(|n| run.windows(n.len()).any(|w| w == *n));
+        // Free-form panic prose: a long printable run with a space. The only such
+        // live constant (the payload magic) is encrypted, so this is safe.
+        let prose = run.len() >= 8 && run.contains(&b' ');
+        if has_needle || prose {
+            for (k, j) in (s..e).enumerate() {
+                image[j] ^= x1b[j % 8] ^ (k as u8).wrapping_mul(31).wrapping_add(0x5a);
+            }
+        }
     }
 }
 
@@ -225,6 +287,15 @@ pub fn protect_binary(
         let at = patch_off + i * 8;
         image[at..at + 8].copy_from_slice(&v.to_le_bytes());
     }
+
+    // VII-F: scramble the dead compiler panic strings in the injected image.
+    scrub_strings(
+        &mut image,
+        (stub.text_off, stub.text_len),
+        (stub.data_off, stub.data_len),
+        (patch_off as u64, patch_len as u64),
+        &x1b,
+    );
 
     // blob = [patched stub image] [pad to 16] [plaintext payload].
     let mut blob = image;
