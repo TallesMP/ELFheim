@@ -1,4 +1,0 @@
-# PIC for all crates so the final PIE links cleanly. Link flags (-nostdlib etc.)
-# are NOT here (they'd crash host build scripts); build.rs passes them via cargo rustc.
-[build]
-rustflags = ["-C", "relocation-model=pic"]

@@ -1,42 +1,16 @@
-//! Injects the loader stub and the data payload into a protected binary:
-//! flattens the stub's image, computes the integrity signature and runtime
-//! secret, patches the stub's runtime placeholders, scrubs the stub's dead
-//! compiler strings (Section VII-F), appends the (encrypted) payload, injects the
-//! blob as one RWX segment, and redirects `e_entry`. At runtime the stub
-//! self-relocates, derives the key, decrypts the payload, checks integrity,
-//! validates the license, and jumps to the original entry.
-
 use std::error::Error;
 
-use rand::rngs::OsRng;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use rand::RngCore;
+use rand::rngs::OsRng;
 use rsa::traits::PublicKeyParts;
-use rsa::{Pkcs1v15Sign, RsaPrivateKey};
+use rsa::{BigUint, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
 use sha2::{Digest, Sha256};
 
 use crate::elf;
-use crate::payload::Payload;
+use crate::payload::{self, ROOT_HASH_START, SECRET_START, SIGNATURE_END, SIGNATURE_START};
 
-/// The freestanding loader stub, embedded as its compiled ELF (see `build.rs`).
-const STUB_ELF: &[u8] = include_bytes!(env!("STUB_ELF_PATH"));
-
-/// Stub `PATCH` sentinels to locate and overwrite; must match `stub/src/main.rs`.
-const SENTINELS: [u64; 9] = [
-    0xE1F0_0D01_C0DE_5A01,
-    0xE1F0_0D02_C0DE_5A02,
-    0xE1F0_0D03_C0DE_5A03,
-    0xE1F0_0D04_C0DE_5A04,
-    0xE1F0_0D05_C0DE_5A05,
-    0xE1F0_0D06_C0DE_5A06,
-    0xE1F0_0D07_C0DE_5A07,
-    0xE1F0_0D08_C0DE_5A08,
-    0xE1F0_0D09_C0DE_5A09,
-];
-
-/// RSA-2048, matching the stub verifier.
-const DRM_KEY_BITS: usize = 2048;
-/// Bytes of the protected image hashed into the payload key.
-const KEY_SELF_BYTES: u64 = 4096;
+const STUB: &[u8] = include_bytes!(env!("STUB_BIN_PATH"));
 
 pub struct Protected {
     pub data: Vec<u8>,
@@ -46,287 +20,142 @@ pub struct Protected {
     pub segment_len: u64,
 }
 
-/// The stub's loadable image flattened to a single span placeable at any base,
-/// plus the offsets of its entry point, its executable code region, and its
-/// writable region (excluded from the string scrub, which must not touch
-/// relocation targets).
-struct StubImage {
-    image: Vec<u8>,
-    entry_off: u64,
-    text_off: u64,
-    text_len: u64,
-    data_off: u64,
-    data_len: u64,
+fn signature_digest(secret: &[u8; 32], before: &[u8], after: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(secret);
+    hash.update(before);
+    hash.update([0u8; SIGNATURE_END - SIGNATURE_START]);
+    hash.update(after);
+    hash.finalize().into()
 }
 
-fn flatten_stub() -> StubImage {
-    let d = STUB_ELF;
-    let phoff = elf::read_u64(d, elf::E_PHOFF) as usize;
-    let phentsize = elf::read_u16(d, elf::E_PHENTSIZE) as usize;
-    let phnum = elf::read_u16(d, elf::E_PHNUM) as usize;
-
-    let mut min_vaddr = u64::MAX;
-    let mut max_vaddr = 0u64;
-    let mut text = None;
-    let mut w_lo = u64::MAX;
-    let mut w_hi = 0u64;
-    for i in 0..phnum {
-        let ph = phoff + i * phentsize;
-        if elf::read_u32(d, ph + elf::P_TYPE) != elf::PT_LOAD {
-            continue;
-        }
-        let vaddr = elf::read_u64(d, ph + elf::P_VADDR);
-        let memsz = elf::read_u64(d, ph + elf::P_MEMSZ);
-        min_vaddr = min_vaddr.min(vaddr);
-        max_vaddr = max_vaddr.max(vaddr + memsz);
-        let flags = elf::read_u32(d, ph + elf::P_FLAGS);
-        if flags & elf::PF_X != 0 && flags & elf::PF_W == 0 {
-            text = Some((vaddr, elf::read_u64(d, ph + elf::P_FILESZ)));
-        }
-        if flags & elf::PF_W != 0 {
-            w_lo = w_lo.min(vaddr);
-            w_hi = w_hi.max(vaddr + memsz);
-        }
-    }
-    assert!(min_vaddr != u64::MAX, "stub has no PT_LOAD segment");
-    let (text_vaddr, text_len) = text.expect("stub has no executable code segment");
-    let (data_off, data_len) = if w_lo == u64::MAX {
-        (0, 0)
-    } else {
-        (w_lo - min_vaddr, w_hi - w_lo)
-    };
-
-    let mut image = vec![0u8; (max_vaddr - min_vaddr) as usize];
-    for i in 0..phnum {
-        let ph = phoff + i * phentsize;
-        if elf::read_u32(d, ph + elf::P_TYPE) != elf::PT_LOAD {
-            continue;
-        }
-        let offset = elf::read_u64(d, ph + elf::P_OFFSET) as usize;
-        let filesz = elf::read_u64(d, ph + elf::P_FILESZ) as usize;
-        let vaddr = elf::read_u64(d, ph + elf::P_VADDR);
-        let dst = (vaddr - min_vaddr) as usize;
-        image[dst..dst + filesz].copy_from_slice(&d[offset..offset + filesz]);
-    }
-
-    StubImage {
-        image,
-        entry_off: elf::read_entry(d) - min_vaddr,
-        text_off: text_vaddr - min_vaddr,
-        text_len,
-        data_off,
-        data_len,
-    }
-}
-
-fn find_unique(image: &[u8], needle: u64) -> Result<usize, Box<dyn Error>> {
-    let bytes = needle.to_le_bytes();
-    let mut found = None;
-    for (i, window) in image.windows(8).enumerate() {
-        if window == bytes {
-            if found.is_some() {
-                return Err(
-                    format!("sentinel {needle:#018x} occurs more than once in the stub").into(),
-                );
-            }
-            found = Some(i);
-        }
-    }
-    found.ok_or_else(|| format!("sentinel {needle:#018x} not found in the stub").into())
-}
-
-fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(data);
-    h.finalize().into()
-}
-
-/// XORs `data` in place with `SHA256(key || counter)`; must match the stub.
-fn keystream_xor(key: &[u8; 32], data: &mut [u8]) {
-    let mut ctr: u64 = 0;
-    let mut off = 0;
-    while off < data.len() {
-        let mut seed = [0u8; 40];
-        seed[..32].copy_from_slice(key);
-        seed[32..40].copy_from_slice(&ctr.to_le_bytes());
-        let ks = sha256(&seed);
-        let n = (data.len() - off).min(32);
-        for j in 0..n {
-            data[off + j] ^= ks[j];
-        }
-        off += n;
-        ctr += 1;
-    }
-}
-
-/// Scrambles compiler-embedded panic strings (crate paths, arithmetic messages,
-/// source file names) in the injected image (article Section VII-F, applied at
-/// the binary level). They are dead data — the stub's panic handler ignores them
-/// — but reveal the protection logic to `strings`/static analysis. Only printable
-/// runs of length >= 6 containing a known giveaway are touched, and never the
-/// executable code, the writable (relocated) region, or the PATCH slots, so live
-/// constants and relocations are preserved.
-fn scrub_strings(image: &mut [u8], code: (u64, u64), data: (u64, u64), patch: (u64, u64), x1b: &[u8; 8]) {
-    const NEEDLES: [&[u8]; 22] = [
-        b".cargo", b"/home/", b"src/", b".rs", b"index out of bounds", b"slice",
-        b"range ", b"modular", b"multiplication", b"divisor", b"shift", b"bounds",
-        b"length", b"does not match", b"should exist", b"mismatch", b"panicked",
-        b"assertion", b"overflow", b"capacity", b"unreachable", b"attempt to",
-    ];
-    let printable = |b: u8| (0x20..0x7f).contains(&b);
-    let overlaps = |s: usize, e: usize, r: (u64, u64)| (s as u64) < r.0 + r.1 && r.0 < e as u64;
-
-    let mut i = 0;
-    while i < image.len() {
-        if !printable(image[i]) {
-            i += 1;
-            continue;
-        }
-        let s = i;
-        while i < image.len() && printable(image[i]) {
-            i += 1;
-        }
-        let e = i;
-        if e - s < 6 || overlaps(s, e, code) || overlaps(s, e, data) || overlaps(s, e, patch) {
-            continue;
-        }
-        let run = &image[s..e];
-        let has_needle = NEEDLES.iter().any(|n| run.windows(n.len()).any(|w| w == *n));
-        // Free-form panic prose: a long printable run with a space. The only such
-        // live constant (the payload magic) is encrypted, so this is safe.
-        let prose = run.len() >= 8 && run.contains(&b' ');
-        if has_needle || prose {
-            for (k, j) in (s..e).enumerate() {
-                image[j] ^= x1b[j % 8] ^ (k as u8).wrapping_mul(31).wrapping_add(0x5a);
-            }
+fn crypt(key: &[u8; 32], data: &mut [u8]) {
+    for (counter, chunk) in data.chunks_mut(32).enumerate() {
+        let mut hash = Sha256::new();
+        hash.update(key);
+        hash.update((counter as u64).to_le_bytes());
+        let stream = hash.finalize();
+        for (byte, mask) in chunk.iter_mut().zip(stream) {
+            *byte ^= mask;
         }
     }
 }
 
-/// Injects the loader stub and payload into `binary`, applying every anti-tamper
-/// layer: runtime-secret bootstrap, self-hash signature and payload encryption.
 pub fn protect_binary(
     mut binary: Vec<u8>,
     dev_modulus: &[u8],
     dev_exponent: &[u8],
     license: &[u8],
 ) -> Result<Protected, Box<dyn Error>> {
-    let orig_entry = elf::read_entry(&binary);
-    let orig_len = binary.len() as u64;
-    let slot = elf::find_note_slot(&binary)?;
-    let (offset, vaddr) = elf::next_segment_placement(&binary, &slot);
-
-    let stub = flatten_stub();
-    let mut image = stub.image;
-
-    let patch_off = find_unique(&image, SENTINELS[0])?;
-    for (i, sentinel) in SENTINELS.iter().enumerate() {
-        let at = patch_off + i * 8;
-        if image[at..at + 8] != sentinel.to_le_bytes() {
-            return Err("stub PATCH array is not laid out as expected".into());
-        }
+    let layout = elf::inspect(&binary)?;
+    let (offset, vaddr) = elf::placement(&binary, &layout)?;
+    let dev_key = payload::public_key(dev_modulus, dev_exponent)?;
+    let license = STANDARD.decode(license)?;
+    if license.len() != 290 || &license[..4] != b"ELFH" || elf::read_u16(&license, 4) != 1 {
+        return Err("invalid license format".into());
     }
-
-    // Runtime secret and integrity signature over the code region (XOR x1).
+    let developer = RsaPublicKey::new(
+        BigUint::from_bytes_be(dev_modulus),
+        BigUint::from_bytes_be(dev_exponent),
+    )?;
+    developer.verify(
+        Pkcs1v15Sign::new::<Sha256>(),
+        &Sha256::digest(&license[..34]),
+        &license[34..],
+    )?;
+    let issued = i64::from_le_bytes(license[18..26].try_into().unwrap());
+    let expires = i64::from_le_bytes(license[26..34].try_into().unwrap());
+    if issued < 0 || expires < issued {
+        return Err("invalid license validity interval".into());
+    }
     let mut rng = OsRng;
-    let x1 = rng.next_u64();
-    let x1b = x1.to_le_bytes();
-
-    // Hash and scan the code region, excluding the PATCH slots (they may fall in
-    // this region and are overwritten below), aligned byte-for-byte with the stub.
-    let patch_len = SENTINELS.len() * 8;
-    let text_off = stub.text_off as usize;
-    let text_len = stub.text_len as usize;
-    let mut masked = Vec::with_capacity(text_len);
-    let mut cc_count = 0u64;
-    for i in 0..text_len {
-        let abs = text_off + i;
-        if abs >= patch_off && abs < patch_off + patch_len {
-            continue;
+    let mut secret = [0u8; 32];
+    rng.fill_bytes(&mut secret);
+    let private = RsaPrivateKey::new(&mut rng, 2048)?;
+    let public = private.to_public_key();
+    let drm_key = payload::public_key(&public.n().to_bytes_be(), &public.e().to_bytes_be())?;
+    let mut image = STUB.to_vec();
+    if image.len() < 720 || &image[8..16] != b"ELFHRUN4" {
+        return Err("invalid bootstrap layout".into());
+    }
+    let sealed = elf::read_u64(&image, 40) as usize;
+    let payload_off = elf::read_u64(&image, 48) as usize;
+    image.resize(payload_off, 0);
+    let regions = image.len() as u64;
+    let executable: Vec<_> = layout
+        .loads
+        .iter()
+        .filter(|s| s.flags & elf::PF_X != 0)
+        .collect();
+    for region in &executable {
+        image.extend_from_slice(&region.vaddr.to_le_bytes());
+        image.extend_from_slice(&region.memsz.to_le_bytes());
+        image.extend_from_slice(&region.offset.to_le_bytes());
+    }
+    let license_off = image.len() as u64;
+    image.extend_from_slice(&license);
+    let dev_table = payload::fragment_key(&mut image, &dev_key, &secret, &mut rng);
+    let drm_table = payload::fragment_key(&mut image, &drm_key, &secret, &mut rng);
+    image.resize(elf::align_up(image.len() as u64, elf::PAGE) as usize, 0);
+    let total = image.len() as u64;
+    if total > 16 * 1024 * 1024 || vaddr.checked_add(total).is_none_or(|end| end >= (1 << 47)) {
+        return Err("injected image is too large".into());
+    }
+    for (field, value) in [
+        (16, total),
+        (24, vaddr),
+        (32, layout.entry),
+        (56, offset + total),
+        (64, offset),
+        (72, executable.len() as u64),
+        (80, regions),
+        (88, license_off),
+        (96, dev_table),
+        (104, drm_table),
+        (112, 1000),
+        (120, 2000),
+    ] {
+        elf::write_u64(&mut image, field, value);
+    }
+    image[SECRET_START..SECRET_START + 32].copy_from_slice(&secret);
+    image[ROOT_HASH_START..ROOT_HASH_START + 32].copy_from_slice(&Sha256::digest(drm_key));
+    let path: &[u8; 16] = b"/proc/self/exe\0\0";
+    for (i, byte) in path.iter().enumerate() {
+        image[704 + i] = byte ^ secret[i];
+    }
+    elf::inject(&mut binary, layout.note_ph, offset, vaddr, &image);
+    let mut memory = Sha256::new();
+    memory.update(secret);
+    for region in &executable {
+        memory.update(&binary[region.offset as usize..(region.offset + region.filesz) as usize]);
+        let mut remaining = region.memsz - region.filesz;
+        let zero = [0u8; 4096];
+        while remaining != 0 {
+            let n = remaining.min(zero.len() as u64) as usize;
+            memory.update(&zero[..n]);
+            remaining -= n as u64;
         }
-        let byte = image[abs];
-        if byte == 0xCC {
-            cc_count += 1;
-        }
-        masked.push(byte ^ x1b[i % 8]);
     }
-    let digest = sha256(&masked);
-
-    let drm_priv = RsaPrivateKey::new(&mut rng, DRM_KEY_BITS)?;
-    let drm_pub = drm_priv.to_public_key();
-    let h1 = drm_priv.sign(Pkcs1v15Sign::new::<Sha256>(), &digest)?;
-
-    let payload = Payload {
-        dev_modulus: dev_modulus.to_vec(),
-        dev_exponent: dev_exponent.to_vec(),
-        license: license.to_vec(),
-        drm_modulus: drm_pub.n().to_bytes_be(),
-        drm_exponent: drm_pub.e().to_bytes_be(),
-        h1,
-    }
-    .serialize();
-    let payload_len = payload.len() as u64;
-
-    let payload_off = elf::align_up(image.len() as u64, 16);
-    let payload_vaddr = vaddr + payload_off;
-    let entry = vaddr + stub.entry_off;
-    let key_bytes = KEY_SELF_BYTES.min(orig_len);
-
-    let values = [
-        (orig_entry as i64 - vaddr as i64) as u64, // [0] delta to original entry
-        payload_off,                               // [1] payload offset
-        patch_off as u64,                          // [2] PATCH self offset
-        x1,                                        // [3] runtime secret
-        key_bytes,                                 // [4] self bytes for the key
-        payload_len,                               // [5] payload length
-        stub.text_off,                             // [6] code region offset
-        stub.text_len,                             // [7] code region length
-        cc_count,                                  // [8] expected 0xCC count
-    ];
-    for (i, v) in values.iter().enumerate() {
-        let at = patch_off + i * 8;
-        image[at..at + 8].copy_from_slice(&v.to_le_bytes());
-    }
-
-    // VII-F: scramble the dead compiler panic strings in the injected image.
-    scrub_strings(
-        &mut image,
-        (stub.text_off, stub.text_len),
-        (stub.data_off, stub.data_len),
-        (patch_off as u64, patch_len as u64),
-        &x1b,
-    );
-
-    // blob = [patched stub image] [pad to 16] [plaintext payload].
-    let mut blob = image;
-    blob.resize(payload_off as usize, 0);
-    blob.extend_from_slice(&payload);
-
-    elf::write_load_segment(
-        &mut binary,
-        slot.note_ph,
-        offset,
-        vaddr,
-        &blob,
-        elf::PF_R | elf::PF_W | elf::PF_X,
-    );
-    elf::set_entry(&mut binary, entry);
-
-    // Derive the key from the finalized head and encrypt the payload in place.
-    let head = sha256(&binary[..key_bytes as usize]);
-    let mut seed = [0u8; 40];
-    seed[..8].copy_from_slice(&x1b);
-    seed[8..40].copy_from_slice(&head);
-    let key = sha256(&seed);
-
-    let pstart = offset as usize + payload_off as usize;
-    keystream_xor(&key, &mut binary[pstart..pstart + payload_len as usize]);
-
+    memory.update(&image[..SIGNATURE_START]);
+    memory.update([0u8; SIGNATURE_END - SIGNATURE_START]);
+    memory.update(&image[SIGNATURE_END..]);
+    let memory_signature = private.sign(Pkcs1v15Sign::new::<Sha256>(), &memory.finalize())?;
+    let mut derive = Sha256::new();
+    derive.update(secret);
+    derive.update(Sha256::digest(&binary[..offset as usize]));
+    let key: [u8; 32] = derive.finalize().into();
+    crypt(&key, &mut binary[offset as usize + sealed..]);
+    let start = offset as usize + SIGNATURE_START;
+    let end = offset as usize + SIGNATURE_END;
+    let digest = signature_digest(&secret, &binary[..start], &binary[end..]);
+    let disk_signature = private.sign(Pkcs1v15Sign::new::<Sha256>(), &digest)?;
+    binary[start..start + 256].copy_from_slice(&disk_signature);
+    binary[start + 256..end].copy_from_slice(&memory_signature);
     Ok(Protected {
         data: binary,
-        entry,
-        payload_vaddr,
+        entry: vaddr,
+        payload_vaddr: vaddr + payload_off as u64,
         segment_vaddr: vaddr,
-        segment_len: blob.len() as u64,
+        segment_len: total,
     })
 }

@@ -1,40 +1,10 @@
-//! Minimal ELF64 surgery: inject a loadable segment by repurposing a `PT_NOTE`
-//! program header into a `PT_LOAD` pointing at bytes appended to the file (the
-//! Silvio Cesare technique), preserving every existing offset. Placement is two
-//! steps ([`next_segment_placement`] then [`write_load_segment`]) so the blob may
-//! depend on its own final virtual address.
-
 use std::error::Error;
 use std::fmt;
 
-const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
-const ELFCLASS64: u8 = 2;
-const ELFDATA2LSB: u8 = 1;
-
-pub(crate) const PT_LOAD: u32 = 1;
-pub(crate) const PT_NOTE: u32 = 4;
+pub const PAGE: u64 = 4096;
 pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
 pub const PF_R: u32 = 4;
-
-pub(crate) const PAGE: u64 = 0x1000;
-
-// ELF64 header field offsets.
-pub(crate) const E_ENTRY: usize = 0x18;
-pub(crate) const E_PHOFF: usize = 0x20;
-pub(crate) const E_PHENTSIZE: usize = 0x36;
-pub(crate) const E_PHNUM: usize = 0x38;
-
-// ELF64 program header field offsets, relative to the entry start.
-pub(crate) const P_TYPE: usize = 0x00;
-pub(crate) const P_FLAGS: usize = 0x04;
-pub(crate) const P_OFFSET: usize = 0x08;
-pub(crate) const P_VADDR: usize = 0x10;
-pub(crate) const P_PADDR: usize = 0x18;
-pub(crate) const P_FILESZ: usize = 0x20;
-pub(crate) const P_MEMSZ: usize = 0x28;
-pub(crate) const P_ALIGN: usize = 0x30;
-pub(crate) const PHDR64_SIZE: usize = 0x38;
 
 #[derive(Debug)]
 pub struct InjectError(String);
@@ -47,132 +17,238 @@ impl fmt::Display for InjectError {
 
 impl Error for InjectError {}
 
-fn err<T>(msg: impl Into<String>) -> Result<T, InjectError> {
-    Err(InjectError(msg.into()))
+#[derive(Clone)]
+pub struct Segment {
+    pub offset: u64,
+    pub vaddr: u64,
+    pub filesz: u64,
+    pub memsz: u64,
+    pub flags: u32,
 }
 
-/// A repurposable `PT_NOTE`, plus the top of the loaded image.
-pub struct NoteSlot {
+pub struct Layout {
+    pub entry: u64,
     pub note_ph: usize,
-    pub max_vaddr_end: u64,
+    pub loads: Vec<Segment>,
 }
 
-/// Validates the header, finds the first `PT_NOTE`, and the top `PT_LOAD` vaddr.
-pub fn find_note_slot(data: &[u8]) -> Result<NoteSlot, InjectError> {
-    validate_header(data)?;
+fn invalid(message: &str) -> InjectError {
+    InjectError(message.into())
+}
 
-    let phoff = read_u64(data, E_PHOFF) as usize;
-    let phentsize = read_u16(data, E_PHENTSIZE) as usize;
-    let phnum = read_u16(data, E_PHNUM) as usize;
-
-    if phentsize < PHDR64_SIZE {
-        return err("program header entry smaller than ELF64");
+pub fn inspect(data: &[u8]) -> Result<Layout, InjectError> {
+    if data.len() < 64 {
+        return Err(invalid("file smaller than ELF64 header"));
     }
-
-    let mut note_ph: Option<usize> = None;
-    let mut max_vaddr_end: u64 = 0;
-    for i in 0..phnum {
-        let ph = phoff + i * phentsize;
-        if ph + PHDR64_SIZE > data.len() {
-            return err("program header table out of bounds");
-        }
-        match read_u32(data, ph + P_TYPE) {
-            PT_NOTE if note_ph.is_none() => note_ph = Some(ph),
-            PT_LOAD => {
-                let end = read_u64(data, ph + P_VADDR) + read_u64(data, ph + P_MEMSZ);
-                max_vaddr_end = max_vaddr_end.max(end);
+    if &data[..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
+        return Err(invalid("expected a little-endian ELF64 executable"));
+    }
+    if read_u16(data, 18) != 62 || !matches!(read_u16(data, 16), 2 | 3) {
+        return Err(invalid(
+            "only x86-64 ET_EXEC/ET_DYN executables are supported",
+        ));
+    }
+    if data[6] != 1 || read_u32(data, 20) != 1 || read_u16(data, 52) != 64 {
+        return Err(invalid("invalid ELF version or header size"));
+    }
+    let phoff = read_u64(data, 32);
+    let count = read_u16(data, 56) as u64;
+    if read_u16(data, 54) != 56 || count == 0 || count == 65535 {
+        return Err(invalid("invalid or unsupported program header table"));
+    }
+    let end = phoff
+        .checked_add(count * 56)
+        .ok_or_else(|| invalid("program header overflow"))?;
+    if end > data.len() as u64 {
+        return Err(invalid("program header table out of bounds"));
+    }
+    let mut loads = Vec::new();
+    let mut notes = Vec::new();
+    let mut dynamics = Vec::new();
+    let mut last_load = 0;
+    for i in 0..count {
+        let ph = (phoff + i * 56) as usize;
+        let kind = read_u32(data, ph);
+        let segment = Segment {
+            flags: read_u32(data, ph + 4),
+            offset: read_u64(data, ph + 8),
+            vaddr: read_u64(data, ph + 16),
+            filesz: read_u64(data, ph + 32),
+            memsz: read_u64(data, ph + 40),
+        };
+        if matches!(kind, 1 | 2) {
+            let end = segment
+                .offset
+                .checked_add(segment.filesz)
+                .ok_or_else(|| invalid("segment file overflow"))?;
+            let vend = segment
+                .vaddr
+                .checked_add(segment.memsz)
+                .ok_or_else(|| invalid("segment address overflow"))?;
+            if end > data.len() as u64 || segment.filesz > segment.memsz || vend >= (1 << 47) {
+                return Err(invalid("invalid segment bounds"));
             }
+        }
+        match kind {
+            1 => {
+                let align = read_u64(data, ph + 48);
+                if align > 1
+                    && (!align.is_power_of_two() || segment.offset % align != segment.vaddr % align)
+                {
+                    return Err(invalid("invalid segment alignment"));
+                }
+                if segment.offset % PAGE != segment.vaddr % PAGE {
+                    return Err(invalid("segment is not page-congruent"));
+                }
+                if segment.flags & PF_X != 0
+                    && (segment.flags & PF_W != 0 || segment.flags & PF_R == 0)
+                {
+                    return Err(invalid(
+                        "executable segments must be readable and not writable",
+                    ));
+                }
+                if loads.last().is_some_and(|previous: &Segment| {
+                    previous.vaddr + previous.memsz > segment.vaddr
+                }) {
+                    return Err(invalid("overlapping or unordered load segments"));
+                }
+                last_load = ph;
+                loads.push(segment);
+            }
+            2 => dynamics.push(segment),
+            4 => notes.push(ph),
             _ => {}
         }
     }
-
-    match note_ph {
-        Some(note_ph) => Ok(NoteSlot {
-            note_ph,
-            max_vaddr_end,
-        }),
-        None => err("no PT_NOTE segment to repurpose in the input binary"),
+    let entry = read_u64(data, 24);
+    if !loads
+        .iter()
+        .any(|s| s.flags & PF_X != 0 && entry >= s.vaddr && entry < s.vaddr + s.filesz)
+    {
+        return Err(invalid("entry point is not in executable file-backed code"));
     }
+    if loads.len() > 128 {
+        return Err(invalid("too many load segments"));
+    }
+    for dynamic in dynamics {
+        let bytes = &data[dynamic.offset as usize..(dynamic.offset + dynamic.filesz) as usize];
+        let mut rela = (0u64, 0u64, 24u64);
+        let mut rel = (0u64, 0u64, 16u64);
+        for item in bytes.chunks_exact(16) {
+            let tag = read_u64(item, 0);
+            let value = read_u64(item, 8);
+            match tag {
+                0 => break,
+                22 => {
+                    return Err(invalid(
+                        "text relocations are unsupported for memory integrity",
+                    ));
+                }
+                30 if value & 4 != 0 => return Err(invalid("DF_TEXTREL is unsupported")),
+                7 => rela.0 = value,
+                8 => rela.1 = value,
+                9 => rela.2 = value,
+                17 => rel.0 = value,
+                18 => rel.1 = value,
+                19 => rel.2 = value,
+                _ => {}
+            }
+        }
+        for (address, size, stride) in [rela, rel] {
+            if size == 0 {
+                continue;
+            }
+            if stride < 16 || size % stride != 0 {
+                return Err(invalid("invalid relocation table"));
+            }
+            let owner = loads
+                .iter()
+                .find(|s| {
+                    address >= s.vaddr
+                        && address
+                            .checked_add(size)
+                            .is_some_and(|end| end <= s.vaddr + s.filesz)
+                })
+                .ok_or_else(|| invalid("relocation table outside load segments"))?;
+            let start = owner.offset + address - owner.vaddr;
+            for item in data[start as usize..(start + size) as usize].chunks_exact(stride as usize)
+            {
+                let target = read_u64(item, 0);
+                if loads.iter().any(|s| {
+                    s.flags & PF_X != 0
+                        && target < s.vaddr + s.memsz
+                        && target.saturating_add(8) > s.vaddr
+                }) {
+                    return Err(invalid("relocation modifies executable code"));
+                }
+            }
+        }
+    }
+    let note_ph = notes
+        .into_iter()
+        .find(|ph| *ph > last_load)
+        .ok_or_else(|| invalid("no PT_NOTE after the last PT_LOAD to repurpose"))?;
+    Ok(Layout {
+        entry,
+        note_ph,
+        loads,
+    })
 }
 
-/// File offset and vaddr for the next injected segment. Both page-aligned, so the
-/// `PT_LOAD` congruence (`p_vaddr == p_offset mod p_align`) holds by construction.
-pub fn next_segment_placement(data: &[u8], slot: &NoteSlot) -> (u64, u64) {
-    let offset = align_up(data.len() as u64, PAGE);
-    let vaddr = align_up(slot.max_vaddr_end, PAGE) + PAGE;
-    (offset, vaddr)
+pub fn placement(data: &[u8], layout: &Layout) -> Result<(u64, u64), InjectError> {
+    let end = layout
+        .loads
+        .iter()
+        .map(|s| s.vaddr + s.memsz)
+        .max()
+        .unwrap_or(0);
+    let vaddr = align_up(end, PAGE)
+        .checked_add(PAGE)
+        .ok_or_else(|| invalid("load address overflow"))?;
+    if vaddr >= (1 << 47) {
+        return Err(invalid("injected address outside userspace"));
+    }
+    Ok((align_up(data.len() as u64, PAGE), vaddr))
 }
 
-/// Appends `blob` at `offset` and rewrites the `PT_NOTE` at `note_ph` into a
-/// `PT_LOAD` (with `flags`) pointing at it.
-pub fn write_load_segment(
-    data: &mut Vec<u8>,
-    note_ph: usize,
-    offset: u64,
-    vaddr: u64,
-    blob: &[u8],
-    flags: u32,
-) {
+pub fn inject(data: &mut Vec<u8>, note_ph: usize, offset: u64, vaddr: u64, blob: &[u8]) {
     data.resize(offset as usize, 0);
     data.extend_from_slice(blob);
-    let len = blob.len() as u64;
-
-    write_u32(data, note_ph + P_TYPE, PT_LOAD);
-    write_u32(data, note_ph + P_FLAGS, flags);
-    write_u64(data, note_ph + P_OFFSET, offset);
-    write_u64(data, note_ph + P_VADDR, vaddr);
-    write_u64(data, note_ph + P_PADDR, vaddr);
-    write_u64(data, note_ph + P_FILESZ, len);
-    write_u64(data, note_ph + P_MEMSZ, len);
-    write_u64(data, note_ph + P_ALIGN, PAGE);
+    write_u32(data, note_ph, 1);
+    write_u32(data, note_ph + 4, PF_R | PF_X);
+    for (field, value) in [
+        (8, offset),
+        (16, vaddr),
+        (24, vaddr),
+        (32, blob.len() as u64),
+        (40, blob.len() as u64),
+        (48, PAGE),
+    ] {
+        write_u64(data, note_ph + field, value);
+    }
+    write_u64(data, 24, vaddr);
 }
 
-pub fn read_entry(data: &[u8]) -> u64 {
-    read_u64(data, E_ENTRY)
-}
-
-pub fn set_entry(data: &mut [u8], entry: u64) {
-    write_u64(data, E_ENTRY, entry);
-}
-
-fn validate_header(data: &[u8]) -> Result<(), InjectError> {
-    if data.len() < 64 {
-        return err("file smaller than ELF64 header");
-    }
-    if data[0..4] != ELF_MAGIC {
-        return err("not an ELF file");
-    }
-    if data[4] != ELFCLASS64 {
-        return err("only ELF64 is supported");
-    }
-    if data[5] != ELFDATA2LSB {
-        return err("only little-endian ELF is supported");
-    }
-    Ok(())
-}
-
-pub(crate) fn align_up(value: u64, align: u64) -> u64 {
+pub fn align_up(value: u64, align: u64) -> u64 {
     (value + align - 1) & !(align - 1)
 }
 
-pub(crate) fn read_u16(d: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([d[off], d[off + 1]])
+pub fn read_u16(data: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap())
 }
 
-pub(crate) fn read_u32(d: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]])
+pub fn read_u32(data: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
 }
 
-pub(crate) fn read_u64(d: &[u8], off: usize) -> u64 {
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&d[off..off + 8]);
-    u64::from_le_bytes(b)
+pub fn read_u64(data: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
 }
 
-pub(crate) fn write_u32(d: &mut [u8], off: usize, v: u32) {
-    d[off..off + 4].copy_from_slice(&v.to_le_bytes());
+pub fn write_u32(data: &mut [u8], offset: usize, value: u32) {
+    data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-pub(crate) fn write_u64(d: &mut [u8], off: usize, v: u64) {
-    d[off..off + 8].copy_from_slice(&v.to_le_bytes());
+pub fn write_u64(data: &mut [u8], offset: usize, value: u64) {
+    data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
