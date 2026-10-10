@@ -7,8 +7,8 @@ use rsa::traits::PublicKeyParts;
 use rsa::{BigUint, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
 use sha2::{Digest, Sha256};
 
-use crate::elf;
 use crate::payload::{self, ROOT_HASH_START, SECRET_START, SIGNATURE_END, SIGNATURE_START};
+use crate::{application, elf};
 
 const STUB: &[u8] = include_bytes!(env!("STUB_BIN_PATH"));
 
@@ -48,6 +48,7 @@ pub fn protect_binary(
     license: &[u8],
 ) -> Result<Protected, Box<dyn Error>> {
     let layout = elf::inspect(&binary)?;
+    let application = application::prepare(&mut binary, &layout)?;
     let (offset, vaddr) = elf::placement(&binary, &layout)?;
     let dev_key = payload::public_key(dev_modulus, dev_exponent)?;
     let license = STANDARD.decode(license)?;
@@ -75,22 +76,29 @@ pub fn protect_binary(
     let public = private.to_public_key();
     let drm_key = payload::public_key(&public.n().to_bytes_be(), &public.e().to_bytes_be())?;
     let mut image = STUB.to_vec();
-    if image.len() < 720 || &image[8..16] != b"ELFHRUN4" {
+    if image.len() < 736 || &image[8..16] != b"ELFHRUN5" {
         return Err("invalid bootstrap layout".into());
     }
     let sealed = elf::read_u64(&image, 40) as usize;
     let payload_off = elf::read_u64(&image, 48) as usize;
     image.resize(payload_off, 0);
+    rng.fill_bytes(&mut image[8..16]);
     let regions = image.len() as u64;
-    let executable: Vec<_> = layout
-        .loads
-        .iter()
-        .filter(|s| s.flags & elf::PF_X != 0)
-        .collect();
-    for region in &executable {
+    for region in &application.integrity {
         image.extend_from_slice(&region.vaddr.to_le_bytes());
         image.extend_from_slice(&region.memsz.to_le_bytes());
         image.extend_from_slice(&region.offset.to_le_bytes());
+    }
+    let encrypted_regions = image.len() as u64;
+    for region in &application.encrypted {
+        for value in [
+            region.vaddr,
+            region.filesz,
+            region.offset,
+            u64::from(region.flags),
+        ] {
+            image.extend_from_slice(&value.to_le_bytes());
+        }
     }
     let license_off = image.len() as u64;
     image.extend_from_slice(&license);
@@ -107,26 +115,25 @@ pub fn protect_binary(
         (32, layout.entry),
         (56, offset + total),
         (64, offset),
-        (72, executable.len() as u64),
+        (72, application.integrity.len() as u64),
         (80, regions),
         (88, license_off),
         (96, dev_table),
         (104, drm_table),
         (112, 1000),
         (120, 2000),
+        (720, application.encrypted.len() as u64),
+        (728, encrypted_regions),
     ] {
         elf::write_u64(&mut image, field, value);
     }
     image[SECRET_START..SECRET_START + 32].copy_from_slice(&secret);
     image[ROOT_HASH_START..ROOT_HASH_START + 32].copy_from_slice(&Sha256::digest(drm_key));
-    let path: &[u8; 16] = b"/proc/self/exe\0\0";
-    for (i, byte) in path.iter().enumerate() {
-        image[704 + i] = byte ^ secret[i];
-    }
+    payload::encrypt_strings(&mut image, sealed, &secret);
     elf::inject(&mut binary, layout.note_ph, offset, vaddr, &image);
     let mut memory = Sha256::new();
     memory.update(secret);
-    for region in &executable {
+    for region in &application.integrity {
         memory.update(&binary[region.offset as usize..(region.offset + region.filesz) as usize]);
         let mut remaining = region.memsz - region.filesz;
         let zero = [0u8; 4096];
@@ -140,6 +147,18 @@ pub fn protect_binary(
     memory.update([0u8; SIGNATURE_END - SIGNATURE_START]);
     memory.update(&image[SIGNATURE_END..]);
     let memory_signature = private.sign(Pkcs1v15Sign::new::<Sha256>(), &memory.finalize())?;
+    for region in &application.encrypted {
+        let mut derive = Sha256::new();
+        derive.update(secret);
+        derive.update(region.vaddr.to_le_bytes());
+        derive.update(region.filesz.to_le_bytes());
+        derive.update(b"ELFHAPP5");
+        let key: [u8; 32] = derive.finalize().into();
+        crypt(
+            &key,
+            &mut binary[region.offset as usize..(region.offset + region.filesz) as usize],
+        );
+    }
     let mut derive = Sha256::new();
     derive.update(secret);
     derive.update(Sha256::digest(&binary[..offset as usize]));

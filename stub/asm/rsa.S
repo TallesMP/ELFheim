@@ -77,10 +77,6 @@ bn_mulmod:
     mov rsi, rbp
     mov ecx, 32
     rep movsq
-    mov rdi, rbp
-    xor eax, eax
-    mov ecx, 64
-    rep stosq
     add rsp, 512
     pop r14
     pop r13
@@ -189,10 +185,6 @@ rsa_verify:
 .Lrsa_bad:
     xor r12d, r12d
 .Lrsa_done:
-    mov rdi, rbx
-    xor eax, eax
-    mov ecx, 161
-    rep stosq
     movzx eax, r12b
     add rsp, 1288
     pop r15

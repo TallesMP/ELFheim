@@ -32,7 +32,7 @@ pub struct Layout {
     pub loads: Vec<Segment>,
 }
 
-fn invalid(message: &str) -> InjectError {
+pub(crate) fn invalid(message: &str) -> InjectError {
     InjectError(message.into())
 }
 
@@ -134,7 +134,7 @@ pub fn inspect(data: &[u8]) -> Result<Layout, InjectError> {
         let bytes = &data[dynamic.offset as usize..(dynamic.offset + dynamic.filesz) as usize];
         let mut rela = (0u64, 0u64, 24u64);
         let mut rel = (0u64, 0u64, 16u64);
-        for item in bytes.chunks_exact(16) {
+        for item in bytes.as_chunks::<16>().0 {
             let tag = read_u64(item, 0);
             let value = read_u64(item, 8);
             match tag {

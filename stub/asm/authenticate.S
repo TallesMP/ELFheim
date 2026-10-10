@@ -57,10 +57,6 @@ authenticate:
 .Lauth_bad:
     xor r15d, r15d
 .Lauth_done:
-    mov rdi, rsp
-    xor eax, eax
-    mov ecx, 53
-    rep stosq
     mov eax, r15d
     add rsp, 424
     pop r15

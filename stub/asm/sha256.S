@@ -95,10 +95,6 @@ sha_final:
     inc ecx
     cmp ecx, 8
     jb .Lsha_output
-    mov rdi, rbx
-    xor eax, eax
-    mov ecx, 14
-    rep stosq
     pop r13
     pop r12
     pop rbx
@@ -230,10 +226,6 @@ sha_compress:
     add [rdi + 20], r13d
     add [rdi + 24], r14d
     add [rdi + 28], r15d
-    mov rdi, rsp
-    xor eax, eax
-    mov ecx, 33
-    rep stosq
     add rsp, 264
     pop r15
     pop r14

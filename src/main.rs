@@ -1,3 +1,4 @@
+mod application;
 mod elf;
 mod license;
 mod loader;

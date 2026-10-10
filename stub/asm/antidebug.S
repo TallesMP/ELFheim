@@ -6,18 +6,20 @@ antidebug:
     push r14
     push r15
     sub rsp, 8328
-    mov rax, 0x65732f636f72702f
-    mov [rsp], rax
-    mov rax, 0x006b7361742f666c
-    mov [rsp + 8], rax
-    mov rax, 0x0000737574617473
-    mov [rsp + 16], rax
+    mov [rsp + 48], r12
+    mov rdi, rsp
+    lea rsi, [rip + runtime_strings + TASK_PATH_OFFSET]
+    lea rdx, [r12 + 128]
+    mov ecx, 16
+    call decode_string
     mov eax, 257
     mov rdi, -100
     mov rsi, rsp
     mov edx, 0x90000
     xor r10d, r10d
     syscall
+    mov qword ptr [rsp], 0
+    mov qword ptr [rsp + 8], 0
     test rax, rax
     js .Ldebug_bad
     mov r12, rax
@@ -72,12 +74,19 @@ antidebug:
     test rax, rax
     js .Ldebug_close_bad
     mov rbx, rax
+    lea rdi, [rsp + 16]
+    lea rsi, [rip + runtime_strings + STATUS_NAME_OFFSET]
+    mov rdx, [rsp + 48]
+    add rdx, 128
+    mov ecx, 8
+    call decode_string
     mov eax, 257
     mov rdi, rbx
     lea rsi, [rsp + 16]
     mov edx, 0x80000
     xor r10d, r10d
     syscall
+    mov qword ptr [rsp + 16], 0
     mov r15, rax
     mov eax, 3
     mov rdi, rbx
@@ -112,18 +121,22 @@ antidebug:
     mov eax, 3
     mov rdi, r15
     syscall
-    lea rsi, [rsp + 4160]
-    lea rdi, [rsi + rbx]
-    mov r8, 0x6950726563617254
+    lea r9, [rsp + 4160]
+    lea r10, [r9 + rbx]
 .Ldebug_find:
-    lea rax, [rsi + 10]
-    cmp rax, rdi
+    lea rax, [r9 + 10]
+    cmp rax, r10
     ja .Ldebug_close_bad
-    cmp [rsi], r8
-    jne .Ldebug_find_next
-    cmp word ptr [rsi + 8], 0x3a64
-    jne .Ldebug_find_next
-    add rsi, 10
+    mov rdi, r9
+    lea rsi, [rip + runtime_strings + TRACER_FIELD_OFFSET]
+    mov rdx, [rsp + 48]
+    add rdx, 128
+    mov ecx, 10
+    call match_string
+    test eax, eax
+    jz .Ldebug_find_next
+    lea rsi, [r9 + 10]
+    mov rdi, r10
 .Ldebug_space:
     cmp rsi, rdi
     jae .Ldebug_close_bad
@@ -139,10 +152,15 @@ antidebug:
     jae .Ldebug_close_bad
     cmp byte ptr [rsi], 10
     jne .Ldebug_close_bad
-    jmp .Ldebug_next
+    jmp .Ldebug_status_next
 .Ldebug_find_next:
-    inc rsi
+    inc r9
     jmp .Ldebug_find
+.Ldebug_status_next:
+    lea rdi, [rsp + 4160]
+    xor eax, eax
+    mov ecx, 512
+    rep stosq
 .Ldebug_next:
     mov r13, rbp
     cmp r13, r14
@@ -152,7 +170,7 @@ antidebug:
     mov eax, 3
     mov rdi, r15
     syscall
-    jmp .Ldebug_next
+    jmp .Ldebug_status_next
 .Ldebug_status_bad:
     mov eax, 3
     mov rdi, r15
@@ -199,9 +217,9 @@ antidebug:
     xor al, 1
     movzx r15d, al
 .Ldebug_done:
-    mov rdi, rsp
+    lea rdi, [rsp + 4160]
     xor eax, eax
-    mov ecx, 1041
+    mov ecx, 512
     rep stosq
     mov eax, r15d
     add rsp, 8328

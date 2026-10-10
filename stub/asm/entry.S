@@ -4,7 +4,7 @@
 image_start:
     jmp bootstrap
     .balign 8
-    .ascii "ELFHRUN4"
+    .ascii "ELFHRUN5"
     .quad 0, 0, 0
     .quad sealed_start, code_end
     .quad 0, 0, 0, 0, 0, 0, 0
@@ -13,6 +13,7 @@ image_start:
     .zero 32
     .zero 512
     .zero 16
+    .quad 0, 0
 
 bootstrap:
     cld
@@ -44,20 +45,19 @@ bootstrap:
     jc fatal
     cmp rax, [r12 + 56]
     jne fatal
-    xor ecx, ecx
-.Lboot_path:
-    mov al, [r12 + rcx + 704]
-    xor al, [r12 + rcx + 128]
-    mov [rsp + rcx], al
-    inc ecx
-    cmp ecx, 16
-    jb .Lboot_path
+    mov rdi, rsp
+    lea rsi, [r12 + 704]
+    lea rdx, [r12 + 128]
+    mov ecx, 16
+    call decode_string
     mov eax, 257
     mov rdi, -100
     mov rsi, rsp
     mov edx, 0x80000
     xor r10d, r10d
     syscall
+    mov qword ptr [rsp], 0
+    mov qword ptr [rsp + 8], 0
     test rax, rax
     js fatal
     mov [rsp + 192], rax
@@ -137,10 +137,6 @@ bootstrap:
     call rax
     mov r10, rax
     mov rdx, [rsp + 232]
-    mov rdi, rsp
-    xor eax, eax
-    mov ecx, 32
-    rep stosq
     mov rsp, r15
     xor ebp, ebp
     jmp r10
@@ -168,33 +164,6 @@ harden:
     ret
 
 fatal:
-    xor ebx, ebx
-    xor ebp, ebp
-    xor esi, esi
-    xor edx, edx
-    xor r8d, r8d
-    xor r9d, r9d
-    xor r10d, r10d
-    xor r12d, r12d
-    xor r13d, r13d
-    xor r14d, r14d
-    xor r15d, r15d
-    pxor xmm0, xmm0
-    pxor xmm1, xmm1
-    pxor xmm2, xmm2
-    pxor xmm3, xmm3
-    pxor xmm4, xmm4
-    pxor xmm5, xmm5
-    pxor xmm6, xmm6
-    pxor xmm7, xmm7
-    pxor xmm8, xmm8
-    pxor xmm9, xmm9
-    pxor xmm10, xmm10
-    pxor xmm11, xmm11
-    pxor xmm12, xmm12
-    pxor xmm13, xmm13
-    pxor xmm14, xmm14
-    pxor xmm15, xmm15
     mov eax, 231
     xor edi, edi
     syscall
@@ -234,20 +203,21 @@ cipher:
     inc qword ptr [rsp + 32]
     jmp .Lcipher_block
 .Lcipher_done:
-    mov rdi, rsp
-    xor eax, eax
-    mov ecx, 10
-    rep stosq
     add rsp, 80
     pop r13
     pop r12
     pop rbx
     ret
 
+.include "strings.S"
 .include "sha256.S"
 .include "rsa.S"
 .include "authenticate.S"
 
 .section .sealed,"ax"
+runtime_strings:
+    .zero RUNTIME_STRINGS_SIZE
+    .balign 16
 .include "runtime.S"
+.include "application.S"
 .include "antidebug.S"

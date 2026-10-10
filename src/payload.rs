@@ -10,6 +10,20 @@ pub const SECRET_START: usize = 128;
 pub const ROOT_HASH_START: usize = 160;
 pub const KEY_LEN: usize = 264;
 
+pub fn encrypt_strings(image: &mut [u8], sealed: usize, secret: &[u8; 32]) {
+    let strings: [(usize, &[u8]); 4] = [
+        (704, b"/proc/self/exe\0\0"),
+        (sealed, b"/proc/self/task\0"),
+        (sealed + 16, b"status\0\0"),
+        (sealed + 24, b"TracerPid:\0\0\0\0\0\0"),
+    ];
+    for (offset, value) in strings {
+        for (i, byte) in value.iter().enumerate() {
+            image[offset + i] = byte ^ secret[i];
+        }
+    }
+}
+
 pub fn public_key(modulus: &[u8], exponent: &[u8]) -> Result<[u8; KEY_LEN], &'static str> {
     if modulus.len() != 256
         || modulus[0] & 0x80 == 0

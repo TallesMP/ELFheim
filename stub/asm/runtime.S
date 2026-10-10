@@ -36,6 +36,10 @@ runtime_entry:
     syscall
     test rax, rax
     jnz fatal
+    call verify_license
+    test eax, eax
+    jz fatal
+    call restore_application
     call verify_all
     mov qword ptr [rsp], -1
     mov eax, 14
@@ -88,12 +92,6 @@ runtime_entry:
     mov rax, r13
     sub rax, [r12 + 24]
     add rax, [r12 + 32]
-    mov r10, rax
-    mov rdi, rsp
-    xor eax, eax
-    mov ecx, 5
-    rep stosq
-    mov rax, r10
     add rsp, 40
     pop r15
     pop r14
@@ -289,56 +287,70 @@ verify_all:
     jz .Lverify_bad
     dispatch 0x5b
 .Lverify_license:
-    mov rdi, r12
-    mov rsi, [r12 + 96]
-    lea rdx, [rsp + 376]
-    call reconstruct
+    call verify_license
     test eax, eax
     jz .Lverify_bad
-    mov rbp, [r12 + 88]
-    add rbp, r12
-    cmp dword ptr [rbp], 0x48464c45
-    jne .Lverify_bad
-    cmp word ptr [rbp + 4], 1
-    jne .Lverify_bad
-    mov rdi, rbp
-    mov esi, 34
-    lea rdx, [rsp + 640]
-    call sha256
-    lea rdi, [rsp + 376]
-    lea rsi, [rbp + 34]
-    lea rdx, [rsp + 640]
-    call rsa_verify
-    test eax, eax
-    jz .Lverify_bad
-    mov eax, 201
-    xor edi, edi
-    syscall
-    test rax, rax
-    js .Lverify_bad
-    cmp rax, [rbp + 18]
-    jl .Lverify_bad
-    cmp rax, [rbp + 26]
-    jg .Lverify_bad
-    cmp rax, [rbx + 8]
-    jl .Lverify_bad
-    mov [rbx + 8], rax
     dispatch 0xff
 .Lverify_done:
-    mov rdi, rsp
-    xor eax, eax
-    mov ecx, 129
-    rep stosq
     add rsp, 1032
     pop r15
     pop rbp
     ret
 .Lverify_bad:
-    mov rdi, rsp
-    xor eax, eax
-    mov ecx, 129
-    rep stosq
     jmp fatal
+
+verify_license:
+    push rbp
+    sub rsp, 304
+    mov rdi, r12
+    mov rsi, [r12 + 96]
+    mov rdx, rsp
+    call reconstruct
+    test eax, eax
+    jz .Llicense_bad
+    mov rbp, [r12 + 88]
+    cmp rbp, [r12 + 48]
+    jb .Llicense_bad
+    mov rax, rbp
+    add rax, 290
+    jc .Llicense_bad
+    cmp rax, [r12 + 16]
+    ja .Llicense_bad
+    add rbp, r12
+    cmp dword ptr [rbp], 0x48464c45
+    jne .Llicense_bad
+    cmp word ptr [rbp + 4], 1
+    jne .Llicense_bad
+    mov rdi, rbp
+    mov esi, 34
+    lea rdx, [rsp + 272]
+    call sha256
+    mov rdi, rsp
+    lea rsi, [rbp + 34]
+    lea rdx, [rsp + 272]
+    call rsa_verify
+    test eax, eax
+    jz .Llicense_bad
+    mov eax, 201
+    xor edi, edi
+    syscall
+    test rax, rax
+    js .Llicense_bad
+    cmp rax, [rbp + 18]
+    jl .Llicense_bad
+    cmp rax, [rbp + 26]
+    jg .Llicense_bad
+    cmp rax, [rbx + 8]
+    jl .Llicense_bad
+    mov [rbx + 8], rax
+    mov eax, 1
+    jmp .Llicense_done
+.Llicense_bad:
+    xor eax, eax
+.Llicense_done:
+    add rsp, 304
+    pop rbp
+    ret
 
 decoy_signature:
     mov rax, [r12 + 128]
@@ -436,16 +448,8 @@ reconstruct:
     mov r14d, 1
     jmp .Lkey_done
 .Lkey_bad:
-    mov rdi, rbp
-    xor eax, eax
-    mov ecx, 33
-    rep stosq
     xor r14d, r14d
 .Lkey_done:
-    mov rdi, rsp
-    xor eax, eax
-    mov ecx, 33
-    rep stosq
     mov eax, r14d
     add rsp, 264
     pop r15
