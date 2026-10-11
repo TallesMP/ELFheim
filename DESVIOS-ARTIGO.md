@@ -1,12 +1,16 @@
 # Desvios entre a implementação e o artigo
 
-## Estado atual — formato 4
+## Estado atual — formato 5
 
 A implementação atual substitui o stub Rust por assembly x86-64 em `stub/asm/`.
-As entradas 1–15 abaixo são o histórico das etapas anteriores; a seção 16, ao
-final, registra o estado que as substitui. Em particular, os formatos de payload
+As entradas 1–15 abaixo são o histórico das etapas anteriores; a seção 16 registra
+a base que as substitui. Em particular, os formatos de payload
 2/3, a auto-relocação, o RWX permanente e as verificações somente na inicialização
-não descrevem mais o código atual. Detalhes do formato estão em `stub/FORMATO.md`.
+não descrevem mais o código atual. A seção 17 atualiza o tratamento das strings e
+o escopo da resposta a violações. A seção 18 acrescenta a cifra da aplicação e a
+remoção de metadados; a seção 19 registra os testes automatizados. O resumo
+vigente está em [divergencias.md](divergencias.md). Detalhes do formato estão em
+`stub/FORMATO.md`.
 
 Este documento registra as decisões de implementação que **divergem** ou
 **especificam além** do que consta em `artigo.tex`. Serve de base para atualizar
@@ -490,16 +494,16 @@ posição, tamanho e destino; os fragmentos também recebem XOR derivado de `x1`
 Tabelas e fragmentos ficam no estágio cifrado e autenticado. A reconstrução valida
 limites, sobreposições e cobertura dos 264 bytes de cada chave.
 
-As chaves reconstruídas, os contextos/hash intermediários e os buffers de caminhos
-e status são apagados depois de usados. A região decifrada é RX; o código não cria
-mapeamento RWX. O limite de core é zerado antes das verificações e a terminação
-silenciosa limpa registradores gerais e XMM. Isso não equivale a apagar toda a
-pilha arbitrária da aplicação ou toda a RAM. Resposta latente permanece pendente.
+A região decifrada é RX; o código não cria mapeamento RWX. O limite de core é
+zerado antes das verificações. A resposta a violações foi simplificada para
+terminação silenciosa, sem apagamento de contexto criptográfico ou resposta
+latente. A limpeza dos buffers de strings permanece restrita ao seu uso, conforme
+a atualização da seção 17.
 
 O dispatcher, os predicados opacos e a isca são assembly explícito. As transições
 são codificadas com `x1`; não dependem mais de `black_box` sobreviver à otimização.
-Os caminhos usados pelo segundo estágio estão dentro da região cifrada, e o
-caminho do bootstrap recebe XOR com `x1`.
+Os caminhos e o nome do campo de status recebem XOR com `x1`, além da cifra do
+segundo estágio quando aplicável, e são consumidos apenas no momento do uso.
 
 ### 16.6 Validação e limites
 
@@ -536,3 +540,102 @@ A validação desta versão sob GDB permanece pendente: a solicitação de execu
 com `ptrace` fora do sandbox foi interrompida. Os ensaios descritos acima não
 constituem avaliação de resistência a remoção completa do DRM ou benchmark
 representativo.
+
+## 17. Strings durante o uso e escopo da resposta
+
+As strings `/proc/self/task`, `status` e `TracerPid:` ocupam os primeiros 40 bytes
+do estágio cifrado, nos offsets relativos 0, 16 e 24. O protetor aplica XOR com
+`x1[i]` a cada byte de cada string, incluindo o preenchimento com zeros. Essa
+camada permanece depois da decifração do estágio inteiro. O caminho
+`/proc/self/exe` mantém o mesmo tratamento no offset 704 do cabeçalho.
+
+O runtime copia os caminhos para a pilha imediatamente antes de `openat` e limpa
+esses buffers assim que a syscall retorna, inclusive em erro. O nome `TracerPid:`
+é decifrado e comparado byte a byte durante a busca, sem reconstruir uma string
+completa em outro buffer. Os dados lidos de cada arquivo de status são limpos
+depois da análise ou no encerramento da rotina em caso de erro. As strings
+permanecem cifradas na imagem RX, que não é modificada para consumi-las.
+
+Por decisão de escopo, envenenamento de estado, resposta latente, destruição do
+contexto criptográfico e alterações destrutivas do executável foram descartados.
+As referências a esses itens como pendências nas seções históricas não se aplicam
+mais. Foram retirados o apagamento geral de registradores na terminação e as
+passadas de limpeza dos contextos criptográficos e frames de trabalho. Permanecem
+as inicializações exigidas pelos algoritmos, a normalização do hash e a limpeza
+dos buffers de strings. A resposta consiste em `exit_group(0)`, preservando a
+política de core dump e a detecção de depuradores.
+
+Essa decisão considera que rotinas de autodestruição acrescentam padrões que
+podem identificar a proteção, e que uma cópia do executável permite reiniciar a
+análise. Não há promessa de apagamento forense da memória. Os algoritmos de
+self-hashing do artigo ainda precisam ser alinhados à convenção documentada na
+seção 16.3; esta atualização não altera o cálculo das assinaturas.
+
+Validação desta atualização: `cargo build --offline`, `cargo fmt --check` e
+ensaios temporários com executável Rust. As strings permaneceram cifradas na
+cópia do runtime em memória durante múltiplos ciclos do monitor; adulterar uma
+string nessa cópia encerrou o processo, assim como invalidar a assinatura no
+arquivo. O Clippy estrito apontou `chunks_exact_to_as_chunks` em `src/elf.rs`, que
+não foi alterado; desconsiderando apenas esse aviso, a verificação passou.
+
+## 18. Cifra e remoção de metadados da aplicação — formato 5
+
+O `protect` agora cifra também o código original da aplicação e suas seções
+`.rodata`/`.srodata` e respectivas subseções, quando identificáveis. A seleção
+preserva cabeçalhos e metadados necessários ao carregador e rejeita relocations
+nas regiões cifradas, aliases e conflitos de permissões de página. A cifra usa
+somente bytes existentes no arquivo, sem escrever sobre a extensão de BSS.
+
+Cada região deriva uma chave independente com
+`SHA256(x1 || vaddr_u64_le || filesz_u64_le || "ELFHAPP5")`, usando o fluxo SHA-256
+com contador já empregado no runtime. A aplicação recebe sua cifra antes da
+derivação da chave do estágio injetado. A assinatura de disco cobre as duas
+regiões cifradas; a assinatura de memória cobre o código e os dados imutáveis
+restaurados, além da imagem do runtime normalizada.
+
+O bootstrap autentica o arquivo antes de executar o segundo estágio. Esse estágio
+valida a licença antes de restaurar a aplicação, usando o load bias em PIE e
+alternando páginas RW → R/RX. A restauração é assembly x86-64, sem libc, TLS ou
+permissões RWX. Depois dela permanecem a verificação completa inicial, a primeira
+verificação do monitor e a fiscalização periódica antes documentadas.
+
+As seções não alocadas são apagadas no arquivo de saída, incluindo símbolos
+estáticos, suas strings, informações de depuração e nomes das seções. A tabela
+de section headers é removida, e o marcador fixo da imagem vira um identificador
+aleatório por proteção. Símbolos dinâmicos, suas strings e tabelas auxiliares
+continuam necessários para a ABI e são preservados. Tabelas de unwind, TLS e
+dados mutáveis também não são removidos. Sem section headers de entrada, a cifra
+continua cobrindo o código, mas não identifica `.rodata` por nome.
+
+Preinitializers e resolvers IFUNC da aplicação executados pelo dynamic linker
+antes de `e_entry` são rejeitados. Bibliotecas que chamem código da aplicação
+nesse intervalo não são suportadas. A proteção não promete ocultar todas as
+fronteiras do ELFheim: bootstrap e program headers permanecem analisáveis, e o
+material de derivação está no arquivo. Os detalhes estão em `stub/FORMATO.md`
+e `docs/PROTECAO-APLICACAO.md`. Executáveis antigos devem ser protegidos novamente
+a partir de seus originais.
+
+## 19. Suíte de regressão reproduzível do formato 5
+
+Os ensaios temporários da seção 18 foram complementados por
+`tests/application_protection.rs`, com fixture Rust em
+`tests/fixtures/application.rs`. A suíte chama o CLI real, gera suas próprias
+chaves/licença e verifica cifra e remoção de metadados, execução preservada,
+adulteração em disco e memória, restrições pré-entry e rejeição de metadados
+inválidos sem panic. As variantes incluem PIE, ET_EXEC, static-PIE, RELR e
+exportação de funções e variáveis resolvidas com `dlsym`.
+
+O teste saudável inclui construtor, thread, unwinding e inspeção das permissões
+de código/dados restaurados; o PIE permanece ativo por quatro segundos para
+atravessar ciclos do monitor. Os testes de adulteração distinguem encerramento
+silencioso de crash e de uma execução que simplesmente não tenha iniciado.
+
+Executar com `cargo test --offline --test application_protection -- --test-threads=1`.
+A matriz, os requisitos e os limites estão em `divergencias.md`. As afirmações
+históricas de que não há suíte de testes referem-se aos ensaios anteriores,
+não ao estado atual. A inspeção das permissões é posterior à restauração e
+não constitui rastreamento de todas as syscalls intermediárias de `mprotect`.
+
+Resultado desta atualização: os cinco testes passaram, sem falhas nem testes
+ignorados. `cargo fmt --check`, formatação da fixture, Clippy estrito com
+`--all-targets` e build release também passaram.
