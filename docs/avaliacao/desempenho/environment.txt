@@ -1,0 +1,147 @@
+unix_timestamp=1794676972
+kernel=Linux arch 7.2.14-arch1-1 #1 SMP PREEMPT_DYNAMIC Fri, 30 Oct 2026 14:32:40 +0000 x86_64 GNU/Linux
+rustc=rustc 1.99.1 (58cf8f9c3 2026-10-13) (Arch Linux rust 1:1.99.1-1)
+openssl=OpenSSL 3.6.5 29 Sep 2026 (Library: OpenSSL 3.6.5 29 Sep 2026)
+cpu=Architecture:                            x86_64
+CPU op-mode(s):                          32-bit, 64-bit
+Address sizes:                           43 bits physical, 48 bits virtual
+Byte Order:                              Little Endian
+CPU(s):                                  12
+On-line CPU(s) list:                     0-11
+Vendor ID:                               AuthenticAMD
+Model name:                              AMD Ryzen 5 2600 Six-Core Processor
+CPU family:                              23
+Model:                                   8
+Thread(s) per core:                      2
+Core(s) per socket:                      6
+Socket(s):                               1
+Stepping:                                2
+Microcode version:                       0x800820d
+Frequency boost:                         enabled
+CPU(s) scaling MHz:                      78%
+CPU max MHz:                             3900.0000
+CPU min MHz:                             1550.0000
+BogoMIPS:                                6786.24
+Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl nonstop_tsc cpuid extd_apicid aperfmperf rapl pni pclmulqdq monitor ssse3 fma cx16 sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw skinit wdt tce topoext perfctr_core perfctr_nb bpext perfctr_llc mwaitx cpb hw_pstate ssbd ibpb vmmcall fsgsbase bmi1 avx2 smep bmi2 rdseed adx smap clflushopt sha_ni xsaveopt xsavec xgetbv1 clzero xsaveerptr arat npt lbrv svm_lock nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold avic v_vmsave_vmload vgif overflow_recov succor smca sev sev_es
+Virtualization:                          AMD-V
+L1d cache:                               192 KiB (6 instances)
+L1i cache:                               384 KiB (6 instances)
+L2 cache:                                3 MiB (6 instances)
+L3 cache:                                16 MiB (2 instances)
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-11
+Vulnerability Gather data sampling:      Not affected
+Vulnerability Ghostwrite:                Not affected
+Vulnerability Indirect target selection: Not affected
+Vulnerability Itlb multihit:             Not affected
+Vulnerability L1tf:                      Not affected
+Vulnerability Mds:                       Not affected
+Vulnerability Meltdown:                  Not affected
+Vulnerability Mmio stale data:           Not affected
+Vulnerability Old microcode:             Not affected
+Vulnerability Reg file data sampling:    Not affected
+Vulnerability Retbleed:                  Mitigation; untrained return thunk; SMT vulnerable
+Vulnerability Spec rstack overflow:      Mitigation; Safe RET
+Vulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl
+Vulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization
+Vulnerability Spectre v2:                Mitigation; Retpolines; IBPB conditional; STIBP disabled; RSB filling; PBRSB-eIBRS Not affected; BHI Not affected
+Vulnerability Srbds:                     Not affected
+Vulnerability Tsa:                       Not affected
+Vulnerability Tsx async abort:           Not affected
+Vulnerability Vmscape:                   Mitigation; IBPB before exit to userspace
+memory=MemTotal:       32783368 kB
+MemFree:        21391268 kB
+MemAvailable:   27209900 kB
+Buffers:         1175068 kB
+Cached:          4635268 kB
+SwapCached:            0 kB
+Active:          3906132 kB
+Inactive:        5856292 kB
+Active(anon):    3906132 kB
+Inactive(anon):        0 kB
+Active(file):          0 kB
+Inactive(file):  5856292 kB
+Unevictable:       82076 kB
+Mlocked:             368 kB
+SwapTotal:      12582908 kB
+SwapFree:       12582908 kB
+Zswap:                 0 kB
+Zswapped:              0 kB
+Dirty:              3412 kB
+Writeback:             0 kB
+AnonPages:       3911368 kB
+Mapped:          1389852 kB
+Shmem:            179068 kB
+KReclaimable:     425732 kB
+Slab:             577308 kB
+SReclaimable:     425732 kB
+SUnreclaim:       151576 kB
+KernelStack:       26080 kB
+PageTables:        52652 kB
+SecPageTables:      3232 kB
+NFS_Unstable:          0 kB
+Bounce:                0 kB
+WritebackTmp:          0 kB
+CommitLimit:    28974592 kB
+Committed_AS:   14274612 kB
+VmallocTotal:   34359738367 kB
+VmallocUsed:       84532 kB
+VmallocChunk:          0 kB
+Percpu:            14976 kB
+HardwareCorrupted:     0 kB
+AnonHugePages:    864256 kB
+ShmemHugePages:        0 kB
+ShmemPmdMapped:        0 kB
+FileHugePages:    952320 kB
+FilePmdMapped:    382976 kB
+CmaTotal:              0 kB
+CmaFree:               0 kB
+Unaccepted:            0 kB
+Balloon:               0 kB
+GPUActive:        152356 kB
+GPUReclaim:       252416 kB
+HugePages_Total:       0
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugepagesize:       2048 kB
+Hugetlb:               0 kB
+DirectMap4k:      618828 kB
+DirectMap2M:    15038464 kB
+DirectMap1G:    18874368 kB
+
+load_at_start=2.23 1.39 1.24 2/1619 54
+
+governor=schedutil
+
+filesystem=tmpfs
+git_head=e73916b44c10402035447c0bd9e0484d6450b75d
+git_status=M DESVIOS-ARTIGO.md
+ M src/elf.rs
+ M src/loader.rs
+ M src/main.rs
+ M src/payload.rs
+ M stub/FORMATO.md
+ M stub/asm/antidebug.S
+ M stub/asm/authenticate.S
+ M stub/asm/entry.S
+ M stub/asm/rsa.S
+ M stub/asm/runtime.S
+ M stub/asm/sha256.S
+?? artigo-formato5.tex
+?? artigo-v2.tex
+?? artigo-v6.tex
+?? divergencias.md
+?? docs/
+?? images/
+?? referencias.bib
+?? src/application.rs
+?? stub/asm/application.S
+?? stub/asm/strings.S
+?? stub/target/
+?? tests/
+cli_sha256=b59ddffaa79859191fd28a037e63ef706aaef918cc3705dee93106a489bd4bc1
+harness_sha256=867c97ce7e8a55efc240a630e59039970c7b961aef83549babad30d98bfc12c1
+fixture_sha256=ee2000704c5ebcc2183fd235aba18a43a422bb34fd7723fe6e91ad38546a1c14
+load_at_end=4.50 2.76 1.82 2/1648 2408
+
