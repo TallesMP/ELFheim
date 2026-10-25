@@ -1,0 +1,497 @@
+
+
+\documentclass[conference]{IEEEtran}
+
+% -----------------------
+% PACOTES
+% -----------------------
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazil]{babel}
+\usepackage{fancyvrb}
+\fvset{fontsize=\small}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{cite}
+\usepackage{float}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+
+% -----------------------
+% TÍTULO
+% -----------------------
+
+\title{Desenvolvimento de um Sistema de Gestão de Direitos Digitais (DRM) para Proteção de Binários ELF}
+
+\author{
+\IEEEauthorblockN{Rian Novelli Barcellos \and Talles Martins Pereira}
+\IEEEauthorblockA{\and Universidade Vila Velha\\
+Ciência da Computação\\
+Vila Velha, Brasil\\
+2026}
+}
+\begin{document}
+
+\maketitle
+
+% -----------------------
+% RESUMO
+% -----------------------
+
+\begin{abstract}
+Este trabalho apresenta o ELFheim, um protetor offline de executáveis ELF para Linux x86-64. O CLI, escrito em Rust, transforma um executável compatível em uma nova saída com licença assinada incorporada, rotinas de segurança em assembly e verificações periódicas de integridade. A implementação do formato 5 combina assinaturas RSA-2048 PKCS\#1 v1.5/SHA-256, fragmentação de chaves públicas, autenticação do arquivo, self-hashing de regiões selecionadas da memória e inspeção de rastreamento das tarefas do processo. A proteção inclui a cifra do segundo estágio injetado, do código original da aplicação e de dados somente leitura identificáveis, além da remoção de símbolos estáticos e informações de depuração. Um bootstrap permanece em claro para iniciar a decifração e a autenticação. Cinco testes automatizados, com múltiplas variantes de executáveis e cenários de adulteração, verificaram o comportamento funcional descrito. Os resultados não constituem uma medição de resistência à engenharia reversa: cabeçalhos e símbolos dinâmicos necessários continuam analisáveis, o material de derivação está no arquivo e não existe uma raiz de confiança externa que impeça a substituição integral do verificador.
+\end{abstract}
+
+\begin{IEEEkeywords}
+DRM, proteção de software, ELF, licenciamento offline, anti-tamper, assembly x86-64, ofuscação.
+\end{IEEEkeywords}
+
+\section{Introdução}
+
+\subsection{Contextualização}
+
+O formato ELF (\textit{Executable and Linkable Format}), utilizado em Linux, organiza o carregamento e a vinculação de programas, sem estabelecer por si só uma barreira à inspeção ou modificação. Ferramentas como \texttt{readelf}, \texttt{objdump} e \texttt{GDB} permitem examinar a estrutura e o comportamento dos executáveis. Sistemas de Gestão de Direitos Digitais (DRM) acrescentam políticas de licenciamento e mecanismos de proteção a esse ambiente.
+
+A proteção executada integralmente na máquina do usuário enfrenta o cenário \textit{man-at-the-end}: o adversário dispõe do próprio artefato e pode observar e modificar seu funcionamento~\cite{collberg1997taxonomy}. Assinaturas digitais permitem autenticar a emissão de uma licença sem distribuir a chave privada do emissor, mas não obrigam um executável modificado a respeitar seu verificador. Por isso, licenciamento, integridade e ofuscação têm funções complementares, sem que a combinação demonstre automaticamente resistência a todos os ataques.
+
+\subsection{Objetivo e Escopo}
+
+O objetivo é implementar e documentar um protetor para executáveis Linux x86-64 compatíveis com o layout aceito pelo ELFheim. O trabalho reúne: (i) incorporação de uma licença assinada; (ii) autenticação do arquivo e verificação periódica de regiões da memória; (iii) inspeção de rastreamento e política de dump; e (iv) cifra de código e remoção de metadados para dificultar a análise estática.
+
+Esta descrição corresponde ao formato 5 do runtime. O CLI é implementado em Rust; o bootstrap, o validador, as rotinas criptográficas injetadas e o monitor são escritos em assembly x86-64. A versão 1 da serialização de licenças é independente da versão do runtime. O escopo não inclui ativação online, vínculo ao hardware, identidade de produto esperada configurada separadamente ou proteção de qualquer arquivo ELF arbitrário.
+
+\subsection{Organização do Artigo}
+
+A Seção~\ref{sec:fundamentos} apresenta os fundamentos; a Seção~\ref{sec:modeloameacas}, o modelo de ameaças; e a Seção~\ref{sec:arquitetura}, a arquitetura. As Seções~\ref{sec:licenciamento}, \ref{sec:antitamper} e \ref{sec:ofuscacao} detalham licenciamento, integridade e ofuscação. A Seção~\ref{sec:validacao} apresenta a validação funcional e suas limitações; a Seção~\ref{sec:conclusao} encerra o trabalho.
+
+\section{Fundamentos Teóricos e Trabalhos Relacionados}
+\label{sec:fundamentos}
+
+\subsection{O Formato ELF}
+
+O cabeçalho principal de um arquivo ELF informa, entre outros campos, arquitetura, tipo, ponto de entrada e localização das tabelas~\cite{tis1995elf}. Os \textit{program headers} descrevem os segmentos utilizados no carregamento; os \textit{section headers}, quando presentes, organizam o conteúdo em unidades lógicas para linkedição e ferramentas de análise. Essa distinção é importante: um executável pode funcionar sem uma tabela de seções, desde que preserve os dados necessários ao carregamento.
+
+Entre as seções usuais estão \texttt{.text}, com instruções; \texttt{.rodata}, com constantes e strings; \texttt{.data}, com dados inicializados; \texttt{.bss}, cujo espaço não corresponde a bytes armazenados no arquivo; e \texttt{.dynamic}, utilizada na vinculação dinâmica. \texttt{.symtab} e sua tabela de strings descrevem símbolos estáticos, enquanto \texttt{.dynsym} e \texttt{.dynstr} participam da resolução dinâmica. Remover estes últimos indiscriminadamente comprometeria a ABI.
+
+A modificação controlada do ponto de entrada e dos segmentos permite incorporar código adicional a um executável~\cite{skoudis2004malware}. Neste trabalho, a injeção utiliza um segmento carregável, e não a criação de uma nova seção identificada pelo carregador.
+
+\subsection{Licenciamento Offline e Criptografia}
+
+Licenciamento offline separa a emissão de uma licença de sua verificação local. O emissor mantém a chave privada; o produto recebe a chave pública para verificar assinaturas~\cite{menezes1996handbook}. A extração da chave pública não fornece, por si só, a capacidade de produzir assinaturas válidas sob o mesmo par.
+
+RSA-PSS e Ed25519 são alternativas para assinaturas digitais; Ed25519 oferece uma representação compacta de chaves e assinaturas~\cite{bernstein2011ed25519}. A escolha implementada no ELFheim é RSA-2048 PKCS\#1 v1.5 com SHA-256, utilizada tanto no licenciamento quanto nas assinaturas de integridade. Não se apresenta Ed25519 como um recurso disponível no protetor.
+
+\subsection{Ofuscação e Anti-Tamper}
+
+A literatura distingue transformações de ofuscação e mecanismos de detecção de adulteração~\cite{collberg1997taxonomy,horne2002towards}. Trabalhos sobre transformação de binários, execução oblivious e proteção de software discutem estratégias e limitações dessas abordagens~\cite{linn2003obfuscation,chen2003oblivious,schrittwieser2016protecting,banescu2018tutorial}.
+
+Executores simbólicos também podem ser usados para analisar verificações e explorar caminhos~\cite{cadar2013symbolic}. Um dispatcher, predicados opacos e interações com o sistema operacional podem exigir tratamento adicional pela ferramenta, mas não demonstram impossibilidade de análise. Em particular, um arquivo concreto pode ser fornecido ao analisador e um predicado algébrico simples pode ser simplificado. O trabalho não presume explosão exponencial de estados nem inviabilidade econômica de um ataque sem avaliação experimental.
+
+\section{Modelo de Ameaças}
+\label{sec:modeloameacas}
+
+Considera-se um usuário com acesso ao executável protegido, a ferramentas de desmontagem, edição hexadecimal, depuração e inspeção de memória. O adversário pode alterar instruções e dados em disco ou memória, comparar artefatos e tentar extrair o código depois da restauração. Não se presume acesso à chave privada do desenvolvedor nem à chave privada efêmera usada durante uma proteção.
+
+O protetor não assume controle confiável do kernel, do hipervisor ou do hardware. Também não dispõe de uma raiz de confiança externa: o bootstrap, o hash de referência da chave de integridade e as verificações são distribuídos no mesmo arquivo que o adversário controla. A assinatura impede a revalidação de alterações mantendo a chave pública confiada, mas não impede, isoladamente, que todo o mecanismo local de confiança seja substituído.
+
+A cifra e a remoção de metadados buscam dificultar a análise estática. Como os materiais de derivação estão no executável e o código é restaurado para executar, não se promete sigilo permanente da aplicação, impossibilidade de extração ou indistinguibilidade entre suas regiões e as do ELFheim. O objetivo é acrescentar trabalho de análise e detectar adulterações nos escopos monitorados, sem afirmar resistência experimentalmente comprovada à remoção integral do DRM.
+
+\section{Arquitetura do Sistema}
+\label{sec:arquitetura}
+
+\subsection{Componentes e Entradas}
+
+O sistema disponibiliza os subcomandos \texttt{gen-license} e \texttt{protect}. O primeiro recebe a chave privada do emissor e os dados da licença. O segundo recebe o ELF original, a chave pública do emissor e a licença, produzindo outro executável. A chave privada do desenvolvedor não é uma entrada de \texttt{protect} e não é incorporada à saída. A geração do par do desenvolvedor ocorre externamente, por exemplo com OpenSSL; não existe subcomando \texttt{gen-key}.
+
+Durante a compilação do CLI, GNU \texttt{as} e \texttt{ld} montam e ligam as rotinas de \texttt{stub/asm/} em uma imagem binária incorporada ao Rust. Em cada proteção, o CLI copia esses bytes e prepara os dados específicos da saída. Não recompila assembly para cada aplicativo protegido.
+
+A imagem contém um bootstrap em claro e um segundo estágio cifrado com o validador, o monitor e as rotinas periódicas. O protetor ainda gera um par RSA de integridade, distinto do par do emissor. Apenas sua pública é incorporada; a privada é utilizada durante a construção e não é serializada.
+
+\begin{figure}[H]
+\centering
+\fbox{\begin{minipage}{0.90\columnwidth}
+\centering
+\textbf{ELFheim: construção em Rust}\\[3pt]
+ELF original + pública do emissor + licença\\
+$\downarrow$\\
+Validação, remoção de metadados e montagem\\
+$\downarrow$\\
+\textbf{Arquivo protegido}\\[3pt]
+Cabeçalhos e metadados obrigatórios preservados\\
+Código e dados selecionados da aplicação cifrados\\
+Bootstrap em claro\\
+Segundo estágio e dados anexados cifrados\\[3pt]
+Duas assinaturas: disco e memória
+\end{minipage}}
+\caption{Organização lógica da proteção no formato 5. O diagrama não representa a ordem física nem as proporções dos segmentos.}
+\label{fig:arquitetura}
+\end{figure}
+
+\subsection{Fluxo de Proteção do Executável}
+
+A construção segue a ordem abaixo, necessária para manter consistentes a cifra e as assinaturas:
+\begin{enumerate}
+\item \textbf{Inspecionar a entrada:} validar ELF64 little-endian, x86-64, tipo ET\_EXEC ou ET\_DYN, limites, alinhamentos, entrada executável e restrições de relocação. Identificar um \texttt{PT\_NOTE} posterior ao último \texttt{PT\_LOAD}.
+\item \textbf{Preparar a aplicação:} selecionar regiões de cifra e integridade, apagar os conteúdos de seções não alocadas e remover a tabela de seções da cópia de saída. Cabeçalhos e metadados necessários ao carregamento são preservados.
+\item \textbf{Validar a licença:} decodificar Base64, conferir tamanho, magic, versão, assinatura e coerência das datas. Nesta fase não se compara a expiração com a hora atual.
+\item \textbf{Gerar e montar os dados:} sortear $x_1$ de 32 bytes e o par RSA de integridade, copiar a imagem assembly e anexar descritores, licença binária e fragmentos de ambas as chaves públicas. Completar o cabeçalho e mascarar strings.
+\item \textbf{Injetar a imagem:} anexar os bytes com alinhamento de 4096 bytes, converter o \texttt{PT\_NOTE} selecionado em \texttt{PT\_LOAD} RX e redirecionar \texttt{e\_entry}. O endereço original é guardado.
+\item \textbf{Assinar a memória esperada:} calcular a referência das regiões originais em claro e da imagem ainda sem cifra externa, com os dois slots de assinatura normalizados como zeros.
+\item \textbf{Cifrar:} cifrar as regiões da aplicação; derivar a chave do segundo estágio usando o prefixo final já cifrado; e cifrar o segundo estágio e seus dados.
+\item \textbf{Assinar e gravar:} assinar o arquivo já cifrado, normalizando os mesmos slots, gravar ambas as assinaturas e salvar a saída com permissão 0755.
+\end{enumerate}
+
+O marcador fixo do template interno, \texttt{ELFHRUN5}, é substituído por oito bytes aleatórios em cada proteção. Isso evita sua identificação literal como assinatura fixa, mas não oculta a estrutura do bootstrap ou dos segmentos.
+
+\subsection{Fluxo de Execução}
+
+O interpretador dinâmico, quando existente, atua antes de \texttt{e\_entry}. Assim, o bootstrap não é necessariamente o primeiro código executado no processo. As restrições da Seção~\ref{sec:compatibilidade} delimitam quais entradas podem depender da restauração posterior.
+
+No caminho suportado, o bootstrap restringe core dumps e configura a política de dump, acessa \texttt{/proc/self/exe}, confere o tamanho do arquivo e deriva a chave do segundo estágio. Uma cópia anônima RW da imagem é decifrada; a chave de integridade é reconstruída e confrontada com sua referência, e a assinatura do arquivo é verificada. A cópia é então alterada para RX e o segundo estágio é chamado.
+
+Esse estágio verifica a licença antes de restaurar a aplicação. Em seguida realiza uma verificação completa, cria o monitor e aguarda sua primeira verificação completa, sinalizada por futex. Somente depois transfere o controle ao endereço de entrada original, calculado com o load bias e com a pilha de entrada restaurada.
+
+A autenticação inicial verifica o arquivo cifrado. A integridade completa da cópia decifrada em memória é conferida pelo próprio segundo estágio depois de ele começar a executar; não se trata de uma atestação externa ou de uma garantia contra alterações da memória entre cópia, autenticação e execução.
+
+\section{Sistema de Validação de Licenças}
+\label{sec:licenciamento}
+
+\subsection{Formato e Geração}
+
+A licença autentica os metadados escolhidos pelo emissor. Seu formato implementado é:
+\begin{Verbatim}[fontsize=\footnotesize]
+Licenca = Base64(Metadados || Assinatura)
+
+Metadados = "ELFH" || versao_formato:u16
+          || usuario:u64 || produto:u32
+          || emissao:i64 || expiracao:i64
+
+Assinatura = RSA-PKCS1-v1.5-SHA256(Metadados)
+\end{Verbatim}
+
+Os inteiros são little-endian. Os metadados ocupam 34 bytes e a assinatura RSA-2048 ocupa 256, totalizando 290 bytes antes do Base64. A versão de formato é 1 e não representa uma versão autorizada do software. Emissão e expiração são timestamps; o gerador usa a hora corrente e soma o número de dias solicitado, cujo padrão é 30.
+
+Os campos de usuário e produto são assinados, mas não são comparados com uma identidade esperada independente no executável. Portanto, o formato não implementa por si só isolamento entre produtos que compartilhem a mesma chave emissora. Não existem hardware binding, flags de licença ou intervalo de versões do produto nesta implementação.
+
+A operação $\operatorname{SignDigest}$ usada nos algoritmos representa assinatura RSA PKCS\#1 v1.5 do digest SHA-256, com a codificação DigestInfo correspondente. $\operatorname{VerifyDigest}$ representa sua verificação; essa notação não implica aplicar SHA-256 duas vezes aos metadados.
+
+\begin{algorithm}
+\caption{Geração de uma licença}
+\label{alg:genlicenca}
+\begin{algorithmic}[1]
+\REQUIRE Privada do emissor $sk_e$, usuário $u$, produto $p$, dias $d$
+\STATE $t_i \leftarrow \operatorname{HoraAtual}()$
+\STATE $t_f \leftarrow t_i + d \cdot 86400$
+\STATE $M \leftarrow \operatorname{Serializar}(u,p,t_i,t_f)$
+\STATE $\sigma \leftarrow \operatorname{SignDigest}(sk_e,H(M))$
+\RETURN $\operatorname{Base64}(M \| \sigma)$
+\end{algorithmic}
+\end{algorithm}
+
+Na proteção, Base64 é decodificado e a licença é anexada como 290 bytes binários à imagem. O usuário final não precisa digitá-la e o runtime não precisa decodificar Base64. Uma troca de licença exige produzir outra saída protegida; o modelo é de licença incorporada por distribuição.
+
+\subsection{Fragmentação das Chaves Públicas}
+
+As duas públicas, do emissor e da integridade, são serializadas em 264 bytes: módulo RSA de 256 bytes big-endian e expoente de oito bytes little-endian. O protetor aceita módulo RSA-2048 e expoente público ímpar entre 3 e $2^{32}-1$.
+
+Cada chave é dividida em fragmentos de 16 a 32 bytes, com um eventual último fragmento menor. A ordem é embaralhada e os fragmentos são separados por preenchimentos aleatórios de 16 a 80 bytes. Tabelas e fragmentos ficam no payload do segundo estágio, cifrado e autenticado.
+
+Cada registro contém offset de origem, comprimento e destino lógico na chave reconstruída. Para $m=\operatorname{u64le}(x_1[0..8))$, os campos são codificados por $\operatorname{ROL}_{64}(v \oplus m,r)$, com rotações 17, 29 e 41, respectivamente. O byte lógico $j$ da chave é mascarado com $x_1[j\bmod32]$. A reconstrução valida limites, ausência de sobreposição e cobertura exata dos 264 bytes; não basta concatenar os fragmentos na ordem física.
+
+\begin{algorithm}
+\caption{Reconstrução de uma chave pública}
+\label{alg:reconstpk}
+\begin{algorithmic}[1]
+\REQUIRE Imagem decifrada $I$, tabela $T$, valor $x_1$
+\STATE $pk \leftarrow \mathbf{0}^{264}$; $cobertura \leftarrow \mathbf{0}^{264}$
+\FOR{cada registro codificado $r$ em $T$}
+    \STATE $(o,n,d) \leftarrow \operatorname{DecodificarRegistro}(r,x_1)$
+    \STATE $\operatorname{ExigirLimitesValidos}(I,o,n,d)$
+    \FOR{$j \leftarrow 0$ até $n-1$}
+        \STATE $\operatorname{Exigir}(cobertura[d+j]=0)$
+        \STATE $pk[d+j] \leftarrow I[o+j] \oplus x_1[(d+j)\bmod32]$
+        \STATE $cobertura[d+j] \leftarrow 1$
+    \ENDFOR
+\ENDFOR
+\STATE $\operatorname{ExigirCoberturaCompleta}(cobertura)$
+\RETURN $pk$
+\end{algorithmic}
+\end{algorithm}
+
+A fragmentação dificulta a localização direta, mas não transforma públicas em segredos. Os buffers de trabalho podem ser reutilizados na pilha; não há promessa de apagamento forense do material criptográfico após cada uso.
+
+\subsection{Verificação da Licença e do Tempo}
+
+O protetor recusa a licença se o tamanho, magic, versão, assinatura ou intervalo de emissão/expiração forem inválidos. Já o runtime também compara as datas com o relógio civil e com a última leitura registrada na execução corrente.
+
+\begin{algorithm}
+\caption{Validação da licença incorporada}
+\label{alg:verificalicenca}
+\begin{algorithmic}[1]
+\REQUIRE Licença binária $L$, tabela $T_e$, última hora $t_a$
+\STATE $\operatorname{ExigirMagicVersaoETamanho}(L)$
+\STATE $M \leftarrow L[0..34)$; $\sigma \leftarrow L[34..290)$
+\STATE $pk_e \leftarrow \operatorname{Reconstruir}(T_e)$
+\STATE $\operatorname{Exigir}(\operatorname{VerifyDigest}(pk_e,H(M),\sigma))$
+\STATE $(t_i,t_f) \leftarrow \operatorname{ExtrairDatas}(M)$
+\STATE $t \leftarrow \operatorname{HoraAtual}()$
+\STATE $\operatorname{Exigir}(t \geq 0 \land t_i \leq t \leq t_f)$
+\STATE $\operatorname{Exigir}(t \geq t_a)$
+\STATE $t_a \leftarrow t$
+\RETURN licença válida
+\end{algorithmic}
+\end{algorithm}
+
+Falhas no runtime levam à terminação silenciosa. A igualdade com o instante de expiração ainda é aceita; o horário posterior é recusado. O estado da última leitura é volátil: não há relógio confiável persistente entre execuções nem proteção geral contra a escolha de uma hora falsa pelo dono do ambiente.
+
+\subsection{Verificação Periódica}
+
+A assinatura e as datas são verificadas antes da restauração da aplicação, na passagem completa inicial e na primeira passagem do monitor. Depois, o monitor repete a validação junto das verificações de integridade e anti-debug. A licença pode, portanto, ser recusada após o aplicativo já ter começado, inclusive por expiração durante a execução.
+
+\section{Mecanismos de Anti-Tamper e Proteção de Runtime}
+\label{sec:antitamper}
+
+\subsection{Derivação e Cifra}
+
+O protetor gera $x_1$ de 256 bits com \texttt{OsRng}. Esse valor é incorporado ao cabeçalho em claro. Para uma região da aplicação com endereço virtual $a$ e comprimento de arquivo $\ell$, a chave é:
+\[
+K_a=H(x_1 \| \operatorname{LE64}(a) \|
+          \operatorname{LE64}(\ell) \| \texttt{ELFHAPP5}).
+\]
+Aqui $H$ é SHA-256. Cada região usa o fluxo
+\[
+S_i=H(K_a \| \operatorname{LE64}(i)),\qquad i=0,1,\ldots,
+\]
+combinado por XOR com blocos de até 32 bytes, reiniciando o contador em zero por região.
+
+Depois de cifrar a aplicação, seja $B$ o arquivo com os cabeçalhos finais e $o$ o offset da imagem injetada. A chave do segundo estágio é:
+\[
+K_s=H(x_1 \| H(B[0..o))).
+\]
+O fluxo do segundo estágio usa a mesma construção com $K_s$, do início do estágio cifrado até o fim da imagem. O prefixo usado na derivação já contém a aplicação cifrada, evitando dependência circular entre ambas as cifras.
+
+Uma alteração nesse prefixo muda a derivação do segundo estágio. Alterações fora do prefixo são cobertas pela assinatura de disco, não por essa dependência de chave. Como todos os materiais de derivação estão no arquivo, a construção é uma camada de proteção local e de dificuldade de análise estática, não um mecanismo de sigilo sustentado por chave externa.
+
+\subsection{Restauração e Permissões}
+
+Depois da autenticação do arquivo e da validação da licença, o segundo estágio percorre descritores com endereço virtual, \texttt{filesz}, offset de arquivo e flags do segmento. O endereço real incorpora o load bias, permitindo a restauração em PIE. A imagem injetada é executada de uma cópia anônima separada das páginas da aplicação.
+
+Para cada região, calcula-se o intervalo de páginas de 4096 bytes que a contém. A rotina usa \texttt{mprotect} para trocar sua permissão para RW sem execução, decifra somente os bytes de arquivo e restaura R ou RX, conforme a permissão original. Não cria páginas RWX. A extensão entre \texttt{filesz} e \texttt{memsz}, quando existente, permanece com o conteúdo zerado pelo carregamento e não é cifrada.
+
+As funções restauradas não recebem uma reescrita de instruções ou de seu grafo de controle. O custo adicional inclui a restauração inicial e as verificações periódicas; não foi quantificado como benchmark.
+
+\subsection{Duas Referências de Integridade e Exclusão Circular}
+\label{sec:selfhash}
+
+A integridade distingue duas representações: o arquivo final com as regiões cifradas e a memória esperada depois da restauração. O par $(sk_d,pk_d)$ de integridade é gerado por proteção; a privada não é gravada no executável. A pública é fragmentada e seu SHA-256 é armazenado como referência no bootstrap.
+
+Seja $I$ a imagem injetada antes da cifra externa e $C$ a concatenação, na ordem dos descritores, dos segmentos executáveis originais completos e das seções somente leitura selecionadas. As extensões \texttt{memsz - filesz} dos segmentos executáveis contribuem com zeros. Os cabeçalhos já estão no layout final ao formar essas referências.
+
+Há dois slots de 256 bytes na imagem: $[192,448)$ para a assinatura de disco e $[448,704)$ para a de memória. Seja $Z_I$ a normalização que substitui ambos por zeros na imagem, e $Z_B$ a mesma operação nos offsets correspondentes do arquivo. Então:
+\begin{align*}
+d_m &= H(x_1 \| C \| Z_I(I)),\\
+\sigma_m &= \operatorname{SignDigest}(sk_d,d_m),\\
+d_d &= H(x_1 \| Z_B(B)),\\
+\sigma_d &= \operatorname{SignDigest}(sk_d,d_d).
+\end{align*}
+
+O digest de memória é calculado antes das duas cifras; o de disco, depois delas. Somente então as assinaturas são gravadas. A normalização resolve a circularidade sem exigir que uma assinatura inclua a si mesma ou a outra. O vínculo com $x_1$ ocorre por prefixo, não por XOR de todos os bytes com $x_1$.
+
+\begin{algorithm}
+\caption{Assinaturas durante a proteção}
+\label{alg:calchash}
+\begin{algorithmic}[1]
+\REQUIRE Arquivo com imagem injetada, regiões $C$, privada $sk_d$
+\STATE $\sigma_m \leftarrow \operatorname{SignDigest}(sk_d,H(x_1\|C\|Z_I(I)))$
+\STATE $\operatorname{CifrarRegioesAplicacao}()$
+\STATE $K_s \leftarrow H(x_1\|H(B[0..o)))$
+\STATE $\operatorname{CifrarSegundoEstagio}(K_s)$
+\STATE $\sigma_d \leftarrow \operatorname{SignDigest}(sk_d,H(x_1\|Z_B(B)))$
+\STATE $\operatorname{GravarSlots}(\sigma_d,\sigma_m)$
+\end{algorithmic}
+\end{algorithm}
+
+A verificação percorre os bytes e acrescenta blocos de zeros ao hash nos slots, sem escrever zeros sobre as assinaturas da imagem RX. O arquivo é lido por mapeamento próprio de \texttt{/proc/self/exe}, enquanto a memória restaurada é lida nos endereços efetivos do processo.
+
+\begin{algorithm}
+\caption{Passagem completa de verificação}
+\label{alg:verifhash}
+\begin{algorithmic}[1]
+\STATE $\operatorname{ExigirPoliticaDumpEAntiDebug}()$
+\STATE $pk_d \leftarrow \operatorname{ReconstruirPublicaIntegridade}()$
+\STATE $\operatorname{Exigir}(H(pk_d)=\operatorname{ReferenciaBootstrap}())$
+\STATE $d_d \leftarrow H(x_1\|Z_B(B_{\mathrm{arquivo}}))$
+\STATE $\operatorname{Exigir}(\operatorname{VerifyDigest}(pk_d,d_d,\sigma_d))$
+\STATE $\operatorname{CompararImagemOriginalComArquivo}()$
+\STATE $d_m \leftarrow H(x_1\|C_{\mathrm{mem}}\|Z_I(I_{\mathrm{mem}}))$
+\STATE $\operatorname{Exigir}(\operatorname{VerifyDigest}(pk_d,d_m,\sigma_m))$
+\STATE $\operatorname{ValidarLicencaIncorporada}()$
+\end{algorithmic}
+\end{algorithm}
+
+A comparação adicional confere a imagem injetada no mapeamento original, ainda cifrada, contra sua representação no arquivo. O hash de memória detecta \textit{hot patching} nas regiões cobertas mesmo quando o arquivo permanece intacto. Não inclui dados mutáveis, bibliotecas compartilhadas ou código JIT. Uma referência criptográfica local também não obriga um verificador inteiramente substituído a executá-la.
+
+\subsection{Monitoramento}
+
+O monitor é criado por \texttt{clone} com compartilhamento de memória, handlers e grupo de threads. Utiliza pilha própria de 128 KiB com uma página de guarda, sem TLS ou participação da libc. Sinais ordinários são bloqueados no monitor; a máscara original da thread de entrada é restaurada.
+
+A thread inicial faz uma passagem completa antes de criar o monitor. O novo monitor repete a passagem e sinaliza prontidão com futex; somente então a entrada original é liberada. A primeira verificação do monitor confirma sua inicialização no caminho que repetirá as verificações, mas não constitui garantia de escalonamento futuro.
+
+A cada ciclo, \texttt{getrandom} determina uma pausa inclusiva entre 1000 e 3000 milissegundos. O intervalo efetivo inclui a duração da verificação e o escalonamento. A proteção é periódica: não garante observação instantânea de toda mudança nem impede que uma alteração temporária ocorra entre passagens.
+
+\subsection{Detecção de Rastreamento}
+\label{sec:antidebug}
+
+O bootstrap configura \texttt{RLIMIT\_CORE} igual a zero e \texttt{PR\_SET\_DUMPABLE=0}. O monitor confere que a política de dump permanece desabilitada. Não utiliza \texttt{PTRACE\_TRACEME} permanente, que instalaria o processo pai como tracer e conflitaria com a interpretação periódica de \texttt{TracerPid}.
+
+A inspeção enumera as tarefas em \texttt{/proc/self/task} e lê o arquivo \texttt{status} de cada uma, exigindo \texttt{TracerPid: 0}. O desaparecimento esperado de uma tarefa durante a enumeração é tolerado; outras falhas de inspeção são tratadas como violação. A enumeração não é um retrato atômico de todas as tarefas em todos os instantes.
+
+As chamadas de sistema são emitidas com a instrução \texttt{syscall} em assembly x86-64, sem wrappers da libc:
+\begin{Verbatim}[fontsize=\footnotesize]
+mov eax, 257
+mov rdi, -100
+mov rsi, rsp
+mov edx, 0x80000
+xor r10d, r10d
+syscall
+\end{Verbatim}
+
+O exemplo representa \texttt{openat} com \texttt{AT\_FDCWD} e \texttt{O\_CLOEXEC}, usando um caminho previamente decifrado no início do buffer de pilha. A ausência de wrappers evita a interposição dessas chamadas por nomes de funções da libc. Não neutraliza bibliotecas que executem antes do bootstrap, alteração direta das instruções ou controle do kernel.
+
+\subsection{Breakpoints e Sondagem Temporal}
+
+Não existe uma varredura independente por opcodes \texttt{0xCC}. A substituição de uma instrução por \texttt{INT 3}, assim como outra alteração nas regiões cobertas, modifica o hash de memória. Bytes \texttt{0xCC} legítimos já existentes não são, por si só, rejeitados. Essa detecção herda os intervalos e os limites do monitor.
+
+A sondagem temporal usa \texttt{LFENCE} e \texttt{RDTSC} em torno de um laço de 64 iterações. O mínimo de oito medições é comparado com um limiar fixo de 50000 unidades do contador, construído a partir de 25000 e um deslocamento. Não há calibração empírica por aplicativo nem medição de todos os seus blocos críticos. Instrumentação, preempção e características do ambiente podem afetar essa heurística.
+
+\subsection{Resposta a Violações}
+\label{sec:resposta}
+
+A resposta é \texttt{exit\_group(0)}, sem mensagem de erro do runtime. Um código de saída zero também pode representar uma violação; por isso, os testes distinguem terminação silenciosa da chegada ao aplicativo e de uma falha por sinal. Erros do CLI durante a construção, por outro lado, são reportados ao desenvolvedor.
+
+Envenenamento de estado, falha latente, autodestruição e apagamento geral do contexto criptográfico foram excluídos do escopo. A limpeza dos buffers temporários de strings reduz sua permanência legível, mas não oferece apagamento forense geral da memória.
+
+\section{Ofuscação de Código e Metadados}
+\label{sec:ofuscacao}
+
+\subsection{Escopo da Cifra}
+
+O formato 5 amplia a proteção além das rotinas injetadas. Cifra os bytes selecionados dos segmentos executáveis originais, incluindo funções, inicialização, finalização e PLT quando presentes, preservando intervalos de cabeçalhos necessários ao carregamento. Também seleciona \texttt{.rodata}, \texttt{.rodata.*}, \texttt{.srodata} e \texttt{.srodata.*} identificáveis e compatíveis com a restauração.
+
+Uma seção somente leitura dentro de um segmento executável pode já estar coberta pela cifra desse segmento. Ela não recebe uma segunda cifra independente sobre os mesmos bytes. Regiões com relocação incompatível ou sobreposição são recusadas, em vez de serem modificadas de forma especulativa.
+
+Na saída, a leitura estática não encontra essas regiões em sua representação original. Depois da restauração, contudo, elas estão em claro na memória e suas instruções mantêm o fluxo de controle original. A cifra não deve ser confundida com virtualização ou transformação do grafo das funções do aplicativo.
+
+\subsection{Dispatcher, Predicado Opaco e Isca}
+
+A rotina de verificação completa utiliza um dispatcher explícito em assembly. Os estados selecionam inspeção de depurador, reconstrução da pública de integridade, verificação de disco, verificação de memória, licença e retorno. O estado é codificado com XOR de parte de $x_1$ e rotação de sete bits.
+
+Um predicado baseado na paridade de $x(x+1)$ mantém um caminho de isca para \texttt{decoy\_signature}. São construções escritas no assembly e mantidas na imagem montada. Não existe uma passada genérica que desmonte o aplicativo e aplique automaticamente técnicas como as discutidas para transformadores de compilador~\cite{junod2015obfuscatorllvm}.
+
+A identidade algébrica é simplificável, e o número de estados é limitado. Por isso, não se atribui ao dispatcher ou ao predicado, sem ensaio específico, uma resistência comprovada a execução simbólica.
+
+\begin{figure}[H]
+\centering
+\setlength{\unitlength}{1pt}
+\begin{picture}(235,150)
+\put(0,66){\framebox(76,28){\shortstack{\scriptsize Dispatcher\\\scriptsize estado codificado}}}
+\put(76,80){\vector(1,0){27}}
+\put(103,17){\line(0,1){120}}
+\put(103,137){\vector(1,0){17}}
+\put(120,128){\framebox(110,18){\scriptsize Anti-debug}}
+\put(103,113){\vector(1,0){17}}
+\put(120,104){\framebox(110,18){\scriptsize Pública de integridade}}
+\put(103,89){\vector(1,0){17}}
+\put(120,80){\framebox(110,18){\scriptsize Assinatura de disco}}
+\put(103,65){\vector(1,0){17}}
+\put(120,56){\framebox(110,18){\scriptsize Assinatura de memória}}
+\put(103,41){\vector(1,0){17}}
+\put(120,32){\framebox(110,18){\scriptsize Licença}}
+\put(103,17){\vector(1,0){17}}
+\put(120,8){\framebox(110,18){\scriptsize Retorno}}
+\end{picture}
+\caption{Seleção lógica dos estados da verificação. Cada etapa concluída codifica o estado seguinte e retorna ao dispatcher; o desenho não é um grafo extraído experimentalmente do binário.}
+\label{fig:dispatcher}
+\end{figure}
+
+\subsection{Remoção de Símbolos e Dados de Depuração}
+
+O assembly é ligado em uma imagem bruta: nomes internos de funções e variáveis não são incorporados como uma \texttt{.symtab} do runtime. Na aplicação, o protetor apaga o conteúdo de seções não alocadas, incluindo a tabela estática de símbolos, suas strings, informações de depuração e nomes de seções, e remove os section headers da saída.
+
+Essa política é remoção de metadados, não renomeação geral de funções. \texttt{.dynsym}, \texttt{.dynstr}, hashes e versões utilizados pelo dynamic linker são preservados. Funções e variáveis exportadas podem, portanto, continuar identificáveis pelo nome, pois importação, interposição e \texttt{dlsym} dependem dessas informações. Preservam-se também TLS, dados mutáveis, relocations e tabelas de unwind necessárias ao funcionamento.
+
+Sem section headers na entrada, os segmentos executáveis ainda podem ser cifrados, mas o protetor não adivinha os limites de \texttt{.rodata} nem localiza todas as tabelas estáticas por seção. O arquivo de entrada não é alterado; a remoção afeta somente a nova saída.
+
+\subsection{Strings e Constantes}
+
+Quatro strings operacionais recebem máscara XOR com bytes de $x_1$: \texttt{/proc/self/exe}, \texttt{/proc/self/task}, \texttt{status} e \texttt{TracerPid:}. A máscara permanece mesmo depois da decifração externa do segundo estágio.
+
+Os caminhos são reconstruídos na pilha imediatamente antes de \texttt{openat}, e seus buffers são limpos após o retorno, inclusive em erro. O nome de campo \texttt{TracerPid:} é comparado byte a byte sem formar uma string completa em outro buffer. Os dados lidos de status também são limpos após a análise. A imagem RX não é escrita para consumir essas strings.
+
+As transformações aritméticas são pontuais, como na codificação de estados e no limiar temporal. Não se descreve uma substituição automática de todas as constantes por cadeias de operações. Parte dos offsets e das estruturas do bootstrap continua reconhecível.
+
+\subsection{Ordem Efetiva da Proteção}
+
+A ofuscação resulta da composição de etapas de build e de proteção. O assembly já contém dispatcher e isca quando é montado; a imagem bruta não leva sua tabela de símbolos. Depois, o CLI remove metadados da aplicação, fragmenta as chaves públicas, completa parâmetros por saída e mascara strings. Após a injeção e a referência de memória, cifra a aplicação e o segundo estágio e produz a assinatura de disco.
+
+Essa ordem substitui a ideia de executar uma sequência genérica de renomeação, transformação de constantes e achatamento sobre um binário arbitrário. O resultado preserva um bootstrap analisável e as estruturas exigidas pela ABI, sem prometer eliminar pistas que distingam aplicação e proteção.
+
+\section{Validação Funcional e Limitações}
+\label{sec:validacao}
+
+\subsection{Suíte Reproduzível}
+
+A suíte \texttt{tests/application\_protection.rs} compila uma fixture Rust, gera chaves e licença temporárias e executa o CLI real. Seus cinco testes agrupam múltiplas variantes e cenários; não correspondem a apenas cinco execuções de programas. O comando de reprodução é:
+\begin{Verbatim}[fontsize=\footnotesize]
+cargo test --offline \
+  --test application_protection \
+  -- --test-threads=1
+\end{Verbatim}
+
+A matriz cobre PIE, ET\_EXEC, static-PIE, relocations RELR e exportações dinâmicas. Compara a saída original e a protegida e confere a preservação de inicializadores, threads, unwinding e resolução de função e variável por \texttt{dlsym}. Verifica que a entrada permanece intacta, que \texttt{.text} e \texttt{.rodata} mudam para ciphertext, que os metadados selecionados são zerados e que o marcador fixo não aparece na saída.
+
+O teste saudável de PIE permanece ativo por quatro segundos para atravessar ciclos do monitor. A fixture inspeciona as permissões de suas regiões restauradas e exige R para o literal de dados e RX para a função. Essa inspeção é posterior à restauração, não um rastreamento de todas as syscalls intermediárias de \texttt{mprotect}.
+
+Os cenários negativos modificam código, \texttt{.rodata}, segundo estágio cifrado e cabeçalho de restauração em disco, exigindo terminação silenciosa antes da chegada à aplicação. Outro cenário altera \texttt{.rodata} já restaurada e exige que o monitor encerre o processo antes de sua conclusão. Há testes de recusa de preinitializers e IFUNCs e de metadados de seção malformados, sem panic ou arquivo protegido parcial.
+
+Os cinco testes foram aprovados, sem falhas ou casos ignorados. Formatação, Clippy estrito em todos os alvos e build release também concluíram. A execução registrada da suíte levou aproximadamente 100 segundos, incluindo geração de chaves e compilação das fixtures; esse valor não é um benchmark do runtime. Ensaios manuais anteriores também executaram \texttt{true}, \texttt{printf} e um layout com cabeçalhos e código no mesmo segmento e extensão BSS.
+
+\subsection{Compatibilidade}
+\label{sec:compatibilidade}
+
+A versão suporta Linux x86-64, ELF64 little-endian, ET\_EXEC e PIE/static-PIE compatíveis. Exige segmentos executáveis legíveis e não graváveis, sem text relocations, e um \texttt{PT\_NOTE} posterior ao último \texttt{PT\_LOAD}. Limites, alinhamentos, regiões de cifra e tabelas de seção são inspecionados, mas isso não equivale à validação de todos os componentes possíveis do formato ELF.
+
+Preinitializers e resolvers IFUNC da aplicação que o dynamic linker executaria antes da decifração são recusados. Bibliotecas que chamem funções da aplicação antes de \texttt{e\_entry} também não são suportadas; essa interação arbitrária não é integralmente detectada pelo CLI. Relocations sobre regiões cifradas, aliases dos mesmos bytes de arquivo, sobreposição com metadados necessários e páginas com permissões conflitantes são rejeitados.
+
+A execução depende de procfs, \texttt{mmap}, \texttt{mprotect}, \texttt{clone}, futex, relógio, \texttt{getrandom} e syscalls de inspeção. Ambientes que proíbam esses recursos podem impedir o início do aplicativo. Binários de versões anteriores precisam ser protegidos novamente a partir dos originais.
+
+\subsection{Cobertura e Limites da Avaliação}
+
+O monitor protege as regiões e tarefas do processo original. Não é reinstalado automaticamente em filhos por \texttt{fork}/\texttt{vfork} e não acompanha outro programa iniciado por \texttt{execve}. Bibliotecas compartilhadas, código JIT e dados mutáveis ficam fora do hash de memória; dados dinâmicos em memória não se tornam imutáveis por estarem assinados no arquivo.
+
+Os materiais de derivação e a referência da pública de integridade residem no próprio executável. A restauração exige código em claro na memória e a resposta depende de que o caminho de verificação seja executado. Assim, assinaturas locais e testes de adulterações delimitadas não demonstram resistência à substituição do bootstrap, à extração de memória ou à remoção completa do DRM.
+
+Não foram apresentados benchmark representativo, taxa de falsos positivos, medição de esforço de engenharia reversa ou ensaios completos sob GDB/ptrace. As hipóteses sobre dificuldade de análise simbólica e custo de ataque permanecem objetivos sujeitos a avaliação, e não resultados demonstrados pelos testes funcionais.
+
+\section{Conclusão}
+\label{sec:conclusao}
+
+\subsection{Contribuições}
+
+O ELFheim integra, em um CLI Rust e em rotinas assembly x86-64, emissão e incorporação de licença, fragmentação de públicas, duas referências assinadas de integridade, inspeção periódica de rastreamento e restauração controlada de código. O formato 5 acrescenta cifra do código original e de dados somente leitura identificáveis, além da remoção de símbolos estáticos e informações de depuração.
+
+A implementação separa as representações de disco e memória, normaliza os slots para evitar circularidade e restaura regiões com permissões RW para R/RX, sem criar RWX. A suíte reproduzível verificou caminhos saudáveis e cenários delimitados de adulteração. Esses resultados sustentam o comportamento funcional descrito, sem demonstrar proteção absoluta ou inviabilidade econômica de ataques.
+
+\subsection{Trabalhos Futuros}
+
+As próximas avaliações podem medir aumento de tamanho, custo de inicialização, consumo periódico, escalonamento e falsos positivos em um conjunto representativo de aplicações. Também são pertinentes a revisão independente das rotinas criptográficas e ensaios contra extração de memória, depuração, execução simbólica e remoção do verificador.
+
+Ampliar o suporte a inicializadores pré-entry, processos descendentes ou outras arquiteturas exigiria alterações próprias. Identidade esperada de produto, novas políticas de licença ou hardware binding são possibilidades de escopo futuro, não funcionalidades presentes. Autodestruição, respostas latentes e apagamento geral de contexto não fazem parte desse planejamento.
+
+\bibliographystyle{IEEEtran}
+\bibliography{referencias}
+
+\end{document}
+

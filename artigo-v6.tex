@@ -1,0 +1,621 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazil]{babel}
+\usepackage{graphicx}
+\usepackage{cite}
+\usepackage{float}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage[hidelinks]{hyperref}
+\floatname{algorithm}{Algoritmo}
+\renewcommand{\algorithmicrequire}{\textbf{Entrada:}}
+\renewcommand{\algorithmicensure}{\textbf{Saída:}}
+\renewcommand{\algorithmicreturn}{\textbf{retorne}}
+\renewcommand{\algorithmicif}{\textbf{se}}
+\renewcommand{\algorithmicthen}{\textbf{então}}
+\renewcommand{\algorithmicelse}{\textbf{senão}}
+\renewcommand{\algorithmicendif}{\textbf{fim se}}
+\renewcommand{\algorithmicwhile}{\textbf{enquanto}}
+\renewcommand{\algorithmicdo}{\textbf{faça}}
+\renewcommand{\algorithmicendwhile}{\textbf{fim enquanto}}
+
+\title{Desenvolvimento de um Sistema de Gestão de Direitos Digitais (DRM) para Proteção de Binários ELF}
+\author{
+\IEEEauthorblockN{Rian Novelli Barcellos e Talles Martins Pereira}
+\IEEEauthorblockA{Universidade Vila Velha\\
+Ciência da Computação\\
+Vila Velha, Brasil\\
+2026}
+}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+O ELFheim é um protetor offline de executáveis ELF para Linux x86-64. A solução reúne três camadas: licenciamento, que verifica a autenticidade e a validade da autorização; anti-tamper, que detecta alterações no arquivo e na memória; e ofuscação, que dificulta a identificação do código e dos dados protegidos. Um programa de preparação incorpora essas camadas ao executável, cuja aplicação é restaurada em memória após as verificações iniciais. O trabalho explora técnicas tradicionais de DRM aplicadas a executáveis ELF em ambientes Unix, apresentando sua integração e avaliação funcional em Linux x86-64. Seis testes funcionais e uma comparação de desempenho com 30 execuções avaliaram preservação de comportamento, expiração da licença durante o uso, resposta a adulterações e custo da proteção em uma aplicação Rust. Os resultados demonstram o funcionamento da solução, mas não medem resistência à remoção integral da proteção. O modelo permanece local: as referências de confiança acompanham o arquivo, e o código restaurado pode ser observado em memória.
+\end{abstract}
+
+\begin{IEEEkeywords}
+DRM, ELF, licenciamento offline, anti-tamper, ofuscação, proteção de software.
+\end{IEEEkeywords}
+
+\section{Introdução}
+
+Ao distribuir um executável, o desenvolvedor entrega a funcionalidade e os elementos necessários para examiná-la. Em Linux, ferramentas permitem localizar instruções, reconhecer dados e acompanhar a execução. Essa visibilidade pode ser usada para alterar verificações de licença ou redistribuir versões sem as restrições previstas.
+
+Um sistema de Gestão de Direitos Digitais, ou DRM, procura controlar o uso autorizado do software. Em uma solução offline, a decisão ocorre na própria máquina do usuário, sem consulta obrigatória a um servidor. Essa característica permite operar sem conectividade, mas exige enfrentar um problema central: o programa que decide autorizar a execução também pode ser inspecionado e modificado.
+
+O ELFheim trata esse problema pela combinação de três camadas. O licenciamento estabelece se uma autorização foi emitida por uma entidade reconhecida e continua válida. O anti-tamper verifica se o programa mantém o conteúdo esperado. A ofuscação dificulta a leitura e a localização dos elementos envolvidos nessas decisões. Cada camada atende a uma necessidade distinta e participa de um mesmo fluxo de execução.
+
+A assinatura de uma licença, por exemplo, pode impedir que uma data seja alterada sem detecção, mas não impede que alguém tente remover o trecho que verifica a assinatura. A integridade procura detectar essa intervenção. A ofuscação, por sua vez, busca tornar mais trabalhoso localizar o verificador e compreender suas dependências. Essa complementaridade motiva a arquitetura, sem representar uma garantia de inviolabilidade.
+
+O objetivo do trabalho é explorar e aplicar os principais métodos tradicionais de DRM a executáveis ELF em ambientes Unix, reunindo licenciamento, anti-tamper e ofuscação. Para isso, apresenta-se o ELFheim, cuja implementação em Rust e assembly atende a Linux x86-64. O protetor transforma um executável compatível em uma saída com licença incorporada e verificações periódicas.
+
+A exploração considera as exigências de carregamento e execução do formato ELF, a distinção entre integridade de disco e memória e a integração das verificações. A avaliação examina o comportamento da aplicação com licença válida, após o vencimento e diante de modificações controladas.
+
+O artigo apresenta os fundamentos na Seção~\ref{sec:fundamentos} e a arquitetura na Seção~\ref{sec:arquitetura}. As Seções~\ref{sec:licenciamento}, \ref{sec:antitamper} e~\ref{sec:ofuscacao} tratam, respectivamente, de licenciamento, anti-tamper e ofuscação. A Seção~\ref{sec:integracao} reúne o fluxo de execução e suas condições de uso; a Seção~\ref{sec:validacao} discute os resultados; e a Seção~\ref{sec:conclusao} apresenta as conclusões.
+
+\section{Fundamentos e Trabalhos Relacionados}
+\label{sec:fundamentos}
+
+\subsection{Executáveis ELF}
+
+O formato ELF descreve como carregar e executar um programa. Seus cabeçalhos identificam arquitetura, entrada e regiões de memória, enquanto outras estruturas atendem à vinculação com bibliotecas. O arquivo também pode conter nomes de funções, seções e dados de depuração que facilitam sua análise.
+
+A proteção distingue informações operacionais de informações auxiliares. Símbolos estáticos podem ajudar a reconhecer funções sem participar do carregamento. Já nomes usados na resolução dinâmica de bibliotecas precisam ser preservados. A remoção indiscriminada comprometeria a compatibilidade.
+
+A modificação de executáveis, incluindo injeção de código e redirecionamento da entrada, é conhecida na análise de software~\cite{skoudis2004malware}. O ELFheim emprega essas operações para acrescentar uma etapa de proteção antes da entrada original da aplicação. O arquivo continua executável pelo sistema operacional, mas passa a conter rotinas e dados adicionais.
+
+\subsection{Licenciamento Offline e Assinaturas}
+
+Uma assinatura digital permite verificar a origem e a integridade de uma mensagem. A entidade emissora utiliza uma chave privada para assinar; quem recebe a mensagem utiliza a chave pública correspondente para verificá-la~\cite{menezes1996handbook}. A separação permite distribuir o verificador sem distribuir a capacidade de emitir novas autorizações.
+
+No licenciamento offline, a mensagem assinada reúne dados como identificação do usuário, produto e período de validade. A verificação confirma que esses dados correspondem à assinatura recebida. A decisão de permitir o uso exige ainda aplicar a política de licença: uma autorização pode ser autêntica e, mesmo assim, estar expirada.
+
+O ELFheim utiliza RSA-2048 com PKCS\#1 v1.5 e SHA-256. O hash é um resumo calculado a partir dos dados examinados, e a assinatura autentica esse resumo. O mesmo conjunto de algoritmos atende ao licenciamento e à integridade do executável, com pares de chaves distintos para essas duas responsabilidades.
+
+\subsection{Anti-Tamper e Autoverificação}
+
+Mecanismos de anti-tamper procuram reconhecer alterações em um programa e definir a resposta correspondente. Horne et al.~\cite{horne2002towards} estudam técnicas de autoverificação dinâmica para aumentar a resistência a adulterações. Chen et al.~\cite{chen2003oblivious} exploram o uso de hashing protegido contra análise. Esses trabalhos situam a integridade como parte da proteção do software, além da simples validação de entradas.
+
+A autoverificação compara o conteúdo observado com uma referência preparada anteriormente. Alterar uma instrução pode invalidar o resumo esperado, desde que o verificador execute corretamente. Essa dependência motiva a combinação de integridade com medidas que dificultam localizar e modificar o próprio verificador.
+
+\subsection{Ofuscação e Análise de Programas}
+
+Collberg et al.~\cite{collberg1997taxonomy} classificam transformações de ofuscação por aspectos como dificuldade de compreensão, resistência à análise e custo. Linn e Debray~\cite{linn2003obfuscation} investigam transformações em código executável para dificultar a desmontagem estática. As revisões de Schrittwieser et al.~\cite{schrittwieser2016protecting} e Banescu e Pretschner~\cite{banescu2018tutorial} discutem técnicas e critérios para avaliar seus efeitos.
+
+Há abordagens que transformam o fluxo de funções durante a compilação, como o Obfuscator-LLVM~\cite{junod2015obfuscatorllvm}. O ELFheim adota outro recorte: aplica cifra e remoção de metadados à aplicação e utiliza construções de fluxo específicas nas rotinas de proteção. Não realiza uma transformação genérica de todas as funções do programa recebido.
+
+Ferramentas de execução simbólica exploram caminhos e resolvem as condições associadas a eles~\cite{cadar2013symbolic}. Por isso, acrescentar ramificações ou expressões indiretas não basta para comprovar resistência. O efeito de uma transformação depende do que o analisador consegue simplificar ou modelar. O presente trabalho avalia o funcionamento das camadas; uma avaliação de esforço de engenharia reversa constitui uma etapa distinta.
+
+\section{Visão Geral da Solução}
+\label{sec:arquitetura}
+
+\subsection{Componentes e Terminologia}
+
+O protetor é o programa que prepara a distribuição; a aplicação é o programa original que será protegido. As rotinas de proteção são o código acrescentado para realizar as verificações e a restauração.
+
+A imagem de proteção é o bloco incorporado ao executável, reunindo essas rotinas e seus dados. Ela contém o bootstrap, código inicial mantido em claro para decifrar o segundo estágio e autenticar o arquivo, e o segundo estágio, conjunto inicialmente cifrado que valida a licença, restaura a aplicação e executa o monitoramento.
+
+O monitor é a thread de proteção, um fluxo de execução que repete as verificações enquanto a aplicação funciona.
+
+\subsection{Atores e Responsabilidades}
+
+O emissor administra a chave privada das licenças; o distribuidor prepara o executável com uma licença emitida; e o usuário final inicia o programa recebido. Uma organização pode acumular emissão e distribuição, mas essas responsabilidades permanecem distintas.
+
+A preparação exige apenas o executável original, a licença e a chave pública do emissor. A chave privada permanece com quem pode autorizar novas emissões.
+
+A interface de linha de comando (CLI) do protetor disponibiliza os comandos \texttt{gen-license}, para emissão, e \texttt{protect}, para preparação do executável. O par de chaves do emissor é criado externamente. O resultado de \texttt{protect} é outro arquivo; o original permanece disponível para manutenção e para a preparação de distribuições futuras.
+
+\begin{table}[htbp]
+\centering
+\caption{Papéis no ciclo de distribuição}
+\label{tab:papeis}
+\begin{tabular}{p{0.25\columnwidth}p{0.65\columnwidth}}
+\hline
+Papel & Responsabilidade \\
+\hline
+Emissor & Definir os dados de autorização e assinar a licença com sua chave privada. \\
+Distribuidor & Reunir executável, licença e chave pública; produzir e entregar a saída protegida. \\
+Usuário final & Iniciar o programa recebido, sujeito às verificações locais de validade e integridade. \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Três Camadas Complementares}
+
+A Tabela~\ref{tab:camadas} organiza a solução pela pergunta que cada camada responde. O licenciamento atua sobre a autorização. O anti-tamper atua sobre o estado do programa e as condições observadas de execução. A ofuscação modifica a representação de código e dados para dificultar sua análise.
+
+\begin{table}[htbp]
+\centering
+\caption{Separação das camadas de proteção}
+\label{tab:camadas}
+\begin{tabular}{p{0.23\columnwidth}p{0.67\columnwidth}}
+\hline
+Camada & Pergunta e mecanismo principal \\
+\hline
+Licenciamento & A autorização é autêntica e está válida? Assinatura dos dados e conferência das datas. \\
+Anti-tamper & O programa conserva o conteúdo esperado? Referências assinadas e verificações de disco, memória e ambiente. \\
+Ofuscação & Como dificultar a leitura dos elementos protegidos? Cifra, fragmentação, remoção de metadados e fluxo indireto. \\
+\hline
+\end{tabular}
+\end{table}
+
+Uma licença válida não implica que o executável esteja íntegro. Da mesma forma, um arquivo íntegro pode conter uma licença expirada. A aplicação depende da aprovação conjunta dessas verificações. A ofuscação contribui para dificultar a intervenção sobre elas, mas não substitui nenhuma decisão de validade.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.9\columnwidth]{images/grafico_cebola.png}
+\caption{Organização conceitual das camadas. A validação de licença é acompanhada por integridade e ofuscação; a figura representa responsabilidades, não o layout físico do arquivo.}
+\label{fig:camadas}
+\end{figure}
+
+\subsection{Preparação e Execução}
+
+Na preparação, o protetor incorpora a licença, acrescenta as rotinas e produz as referências de integridade. Na execução, essas rotinas verificam o arquivo, restauram a aplicação e mantêm o acompanhamento periódico.
+
+O Algoritmo~\ref{alg:protecao} resume essas responsabilidades, abstraindo formatos internos e operações elementares. Falhas de compatibilidade ou validação interrompem a construção e são reportadas ao distribuidor.
+
+\begin{algorithm}[htbp]
+\caption{Preparação de uma distribuição protegida}
+\label{alg:protecao}
+\begin{algorithmic}[1]
+\REQUIRE Executável original, licença e chave pública do emissor
+\ENSURE Novo executável protegido
+\STATE Verificar a compatibilidade do executável.
+\STATE Conferir a estrutura e a assinatura da licença.
+\STATE Preparar código, dados e metadados selecionados.
+\STATE Incorporar licença e rotinas de proteção.
+\STATE Registrar a integridade esperada da memória restaurada.
+\STATE Cifrar as regiões selecionadas e o segundo estágio.
+\STATE Registrar a integridade do arquivo resultante.
+\STATE Gravar as assinaturas e salvar o novo executável.
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Modelo de Ameaças}
+\label{sec:modeloameacas}
+
+Considera-se um adversário que possui o arquivo protegido e pode inspecioná-lo, modificá-lo e acompanhar sua execução. Ele pode comparar distribuições, alterar instruções e dados e examinar a memória depois da restauração. Não se presume acesso à chave privada do emissor nem à chave privada utilizada para assinar a integridade durante a preparação.
+
+Bootstrap, verificações e referências de confiança acompanham o executável controlado pelo adversário. As assinaturas detectam alterações enquanto o verificador e a chave reconhecida forem preservados; a substituição conjunta desses elementos excede essa garantia local.
+
+Também não se pressupõe controle confiável do sistema operacional ou do hardware. A solução procura detectar intervenções no escopo acompanhado e aumentar o esforço necessário para analisar suas camadas. Sua avaliação deve, portanto, distinguir funcionamento correto das verificações de resistência a um atacante que possa reconstruir toda a proteção.
+
+\section{Licenciamento}
+\label{sec:licenciamento}
+
+\subsection{Da Autorização à Licença Assinada}
+
+A licença representa uma autorização emitida para uma distribuição. Ela reúne identificação do usuário, identificação do produto, data de emissão e data de expiração, além de informações que permitem reconhecer seu formato. O emissor assina esse conjunto com sua chave privada.
+
+A assinatura vincula os campos entre si. Alterar apenas a expiração, mantendo os demais dados e a assinatura, faz a verificação deixar de corresponder. O usuário pode ler ou copiar uma licença, mas conhecer sua chave pública não fornece a capacidade de produzir uma nova assinatura válida para outros dados.
+
+A licença assinada, denominada token, utiliza Base64 para representar seu conteúdo binário como texto para armazenamento e transporte, sem cifrá-lo ou acrescentar autenticidade. O protetor decodifica o token antes de incorporá-lo ao executável.
+
+\begin{table}[htbp]
+\centering
+\caption{Informações e alcance da licença}
+\label{tab:licenca}
+\begin{tabular}{p{0.30\columnwidth}p{0.60\columnwidth}}
+\hline
+Informação & Função na solução \\
+\hline
+Identificação e versão & Reconhecer o formato dos dados recebidos. \\
+Usuário e produto & Registrar os identificadores declarados pelo emissor. \\
+Emissão e expiração & Delimitar o período aceito durante a execução. \\
+Assinatura & Permitir verificar a autenticidade dos campos anteriores. \\
+\hline
+\end{tabular}
+\end{table}
+
+O gerador utiliza a hora corrente como emissão e soma o período solicitado para determinar a expiração. O padrão é de 30 dias. A versão registrada identifica o formato da licença; não define quais versões comerciais do aplicativo podem ser utilizadas.
+
+\subsection{Autenticidade e Validade}
+
+A decisão primeiro confere se a assinatura corresponde aos dados e à chave pública do emissor. Depois, verifica se o horário está no período autorizado. Uma licença pode, portanto, ser autêntica e estar expirada.
+
+Na construção, o protetor confere a estrutura, a assinatura e a coerência das datas, incluindo a ordem entre emissão e expiração. Nessa etapa, não compara o prazo com o relógio atual. O controle temporal ocorre durante a execução do arquivo protegido.
+
+O Algoritmo~\ref{alg:licenca} descreve a decisão de licença durante a execução. A hora aceita é conservada enquanto o processo permanece ativo, permitindo reconhecer regressões nas leituras seguintes. A igualdade com o instante de expiração ainda é aceita; um horário posterior é recusado.
+
+\begin{algorithm}[htbp]
+\caption{Decisão de licença durante a execução}
+\label{alg:licenca}
+\begin{algorithmic}[1]
+\REQUIRE Licença incorporada, chave pública do emissor e última hora aceita
+\IF{a licença estiver malformada ou a assinatura for inválida}
+    \RETURN autorização recusada.
+\ENDIF
+\STATE Consultar o relógio e conferir o período autorizado.
+\IF{o prazo não permitir o uso ou o relógio tiver regredido}
+    \RETURN autorização recusada.
+\ENDIF
+\STATE Registrar a leitura atual para a próxima verificação.
+\RETURN autorização aceita.
+\end{algorithmic}
+\end{algorithm}
+
+A verificação acontece antes da restauração da aplicação e volta a ocorrer durante o monitoramento. Isso permite que uma licença deixe de ser aceita depois do início do programa. Por exemplo, uma execução iniciada dentro do prazo pode ser encerrada quando uma passagem posterior observar que o prazo terminou.
+
+\subsection{Distribuição com Licença Incorporada}
+
+O executável já contém a licença: não há solicitação de token ou arquivo externo de ativação durante o uso.
+
+A renovação exige emitir outra licença e proteger novamente o executável original. Não há atualização da autorização dentro de uma cópia já distribuída.
+
+O modelo não acompanha quantas cópias estão em uso. Sem vínculo ao hardware, cópias do mesmo arquivo conservam a mesma licença; não há uma sessão individual registrada em serviço central.
+
+\subsection{Alcance da Política}
+
+Os identificadores de usuário e produto fazem parte da assinatura, porém não são comparados com uma identidade esperada independente no executável. Isso significa que a autenticidade do campo de produto não basta para separar produtos que utilizem a mesma chave emissora. Uma política mais restritiva precisaria acrescentar essa decisão explicitamente.
+
+Não há vínculo ao hardware, flags de funcionalidades ou intervalo de versões autorizadas. A política atual combina autenticidade e período de validade. Essa delimitação permite interpretar o resultado de uma verificação sem atribuir ao formato decisões que ele apenas poderia representar.
+
+O estado temporal não persiste entre inicializações. Ele detecta regressões dentro da execução corrente, mas não resolve uma hora incorreta escolhida antes de iniciar o programa. A decisão depende do relógio disponível no ambiente.
+
+\section{Anti-Tamper}
+\label{sec:antitamper}
+
+\subsection{Referências de Integridade}
+
+O anti-tamper responde à possibilidade de o executável ser alterado depois da proteção. Para isso, o construtor prepara referências assinadas do conteúdo que deverá ser observado. Durante a execução, o programa calcula novamente os resumos e verifica sua correspondência com as assinaturas.
+
+Cada proteção gera um par de chaves exclusivo para integridade, separado do par usado nas licenças. A chave privada assina as referências durante a construção e não é gravada no executável. A chave pública é incorporada para permitir as verificações posteriores. Dessa forma, emissão de autorizações e registro do conteúdo protegido permanecem responsabilidades distintas.
+
+A proteção guarda ainda um hash de referência dessa chave pública no bootstrap. Quando a chave é reconstruída, seu resumo precisa corresponder à referência antes do uso. A comparação dificulta a substituição isolada da chave pública, respeitando o limite de confiança local apresentado na Seção~\ref{sec:modeloameacas}.
+
+\subsection{Por que Verificar Disco e Memória}
+
+O arquivo distribuído contém regiões cifradas, enquanto a memória da aplicação precisa conter instruções restauradas. Essas representações são diferentes mesmo em uma execução correta. Comparar ambas com um único resumo trataria a restauração legítima como adulteração.
+
+O ELFheim utiliza duas referências. A assinatura de disco corresponde ao arquivo após a cifra. A assinatura de memória corresponde às regiões da aplicação depois da restauração e à imagem de proteção sem a cifra externa. A Figura~\ref{fig:integridade} apresenta essa distinção.
+
+\begin{figure}[htbp]
+\centering
+\fbox{\parbox{0.85\columnwidth}{\centering
+\textbf{Arquivo distribuído}\\[4pt]
+Aplicação e segundo estágio cifrados\\
+Bootstrap e estruturas de carregamento\\[4pt]
+\textit{Referência assinada de disco}}}
+\par\medskip
+\fbox{\parbox{0.85\columnwidth}{\centering
+\textbf{Memória em execução}\\[4pt]
+Código e dados imutáveis restaurados\\
+Imagem de proteção decifrada\\[4pt]
+\textit{Referência assinada de memória}}}
+\caption{Duas referências para duas representações legítimas. A restauração muda os bytes observados, mas cada estado possui sua própria verificação.}
+\label{fig:integridade}
+\end{figure}
+
+A referência de memória é preparada sem executar a aplicação: o protetor utiliza os bytes e as informações de carregamento do original para compor o estado esperado. Isso permite assiná-la antes da cifra. A referência de disco é produzida depois, quando as regiões já estão na forma que será distribuída.
+
+As próprias assinaturas ocupam espaço no arquivo e na imagem de proteção carregada. Para evitar que o cálculo dependa do valor que ainda será produzido, seus espaços são considerados preenchidos por zeros durante ambas as verificações. A mesma convenção é aplicada na construção e na execução, sem apagar as assinaturas armazenadas.
+
+\subsection{Cobertura das Verificações}
+
+A verificação de disco examina o conteúdo do arquivo por um mapeamento do próprio executável. A verificação de memória examina os segmentos executáveis originais, os dados somente leitura selecionados e a imagem de proteção decifrada. Há ainda uma comparação da imagem de proteção originalmente carregada com sua representação no arquivo.
+
+Uma edição no arquivo pode ser recusada antes da entrada da aplicação. Uma mudança apenas em memória pode ser reconhecida depois da restauração, mesmo com o arquivo intacto.
+
+\begin{table}[htbp]
+\centering
+\caption{Escopo de observação do anti-tamper}
+\label{tab:cobertura}
+\begin{tabular}{p{0.28\columnwidth}p{0.62\columnwidth}}
+\hline
+Elemento & Forma de acompanhamento \\
+\hline
+Arquivo protegido & Assinatura da representação cifrada. \\
+Código e dados imutáveis selecionados & Assinatura da representação restaurada em memória. \\
+Rotinas de proteção & Integridade da imagem de proteção e comparação com o conteúdo esperado. \\
+Licença & Nova verificação da assinatura e das datas a cada passagem. \\
+Dados mutáveis, bibliotecas e código gerado dinamicamente & Fora do hash de memória da aplicação. \\
+\hline
+\end{tabular}
+\end{table}
+
+Dados mutáveis, como contadores e buffers, precisam variar durante o uso. Excluí-los evita interpretar operações normais como adulteração; a integridade de memória se concentra em conteúdo com representação estável.
+
+\subsection{Monitoramento Periódico}
+
+Uma verificação restrita à inicialização deixaria de observar alterações posteriores. O monitor compartilha a memória do processo com a aplicação. Sua primeira passagem precisa concluir antes de a entrada original ser liberada.
+
+O Algoritmo~\ref{alg:monitor} reúne licença, integridade e inspeção do ambiente em cada passagem. Uma falha encerra o processo.
+
+\begin{algorithm}[htbp]
+\caption{Acompanhamento da execução protegida}
+\label{alg:monitor}
+\begin{algorithmic}[1]
+\STATE Conferir ambiente, integridade e licença.
+\IF{alguma verificação falhar}
+    \STATE Encerrar o processo.
+\ENDIF
+\STATE Sinalizar que o monitor está pronto.
+\WHILE{o processo estiver ativo}
+    \STATE Aguardar uma pausa sorteada entre 1 e 3 segundos.
+    \STATE Repetir as verificações de ambiente, integridade e licença.
+    \IF{alguma verificação falhar}
+        \STATE Encerrar o processo.
+    \ENDIF
+\ENDWHILE
+\end{algorithmic}
+\end{algorithm}
+
+A pausa varia para evitar uma agenda inteiramente fixa. O intervalo efetivo também inclui o tempo das verificações e o escalonamento do sistema. Portanto, os três segundos representam o limite da pausa sorteada, não um prazo garantido para detectar qualquer alteração.
+
+Alterações que apareçam e desapareçam entre passagens podem escapar à detecção. A sinalização inicial confirma a prontidão do monitor, mas não garante seu escalonamento futuro.
+
+\subsection{Inspeção de Depuração}
+
+A proteção complementa os hashes com sinais de rastreamento. O bootstrap restringe a geração de despejos de memória, e o monitor confere a política de dumpabilidade. Também consulta as tarefas do processo em procfs, sistema de arquivos virtual do Linux que expõe informações sobre processos, e verifica se o campo \texttt{TracerPid} indica associação com um depurador.
+
+A inspeção considera que threads podem terminar enquanto são enumeradas. O desaparecimento esperado de uma tarefa é tolerado; falhas que impedem avaliar as demais condições são tratadas como violação. Essa leitura representa os instantes em que as tarefas foram examinadas, sem formar uma observação simultânea de todo o processo.
+
+Breakpoints que substituem instruções nas regiões monitoradas também alteram o hash de memória. Não é necessária uma busca separada por um byte específico para reconhecer essa modificação. O conteúdo original constitui a referência, inclusive quando contém instruções de interrupção legítimas.
+
+Uma sondagem temporal acrescenta outra indicação: executa um pequeno trabalho repetido e compara sua duração com um limiar fixo. A intenção é reconhecer atrasos associados a certas formas de instrumentação. Como escalonamento e características do ambiente também influenciam o tempo, essa medida é uma heurística, não uma prova de presença de depurador.
+
+\subsection{Resposta a Violações}
+
+Ao observar uma falha, as rotinas de proteção encerram o processo inteiro de forma silenciosa. Não tentam corrigir os bytes alterados nem continuar com parte das verificações aprovada. A resposta reúne em um único comportamento as recusas de licença, integridade e ambiente.
+
+A terminação utiliza código zero, que isoladamente não distingue execução legítima de violação. A avaliação também verifica início, conclusão e terminação por sinal, conforme a Seção~\ref{sec:validacao}.
+
+Os erros encontrados durante a preparação são reportados pelo CLI ao distribuidor. O silêncio se aplica às rotinas de proteção incorporadas. Autodestruição, respostas atrasadas e apagamento geral do contexto criptográfico não fazem parte da política adotada.
+
+\section{Ofuscação}
+\label{sec:ofuscacao}
+
+\subsection{Objetivo e Alcance}
+
+A ofuscação procura reduzir as informações diretamente disponíveis a quem examina o executável. No ELFheim, ela atua sobre o conteúdo armazenado, os metadados e a organização das rotinas de proteção. Seu papel é dificultar a localização e a compreensão dos elementos que sustentam as outras camadas.
+
+O código da aplicação e os dados somente leitura identificáveis recebem cifra no arquivo. O segundo estágio também é cifrado, incluindo seus dados de licença e fragmentos de chaves. O bootstrap inicia a recuperação desses elementos.
+
+A cifra não transforma o fluxo das funções da aplicação. Depois de restauradas, elas executam suas instruções originais. As mudanças específicas de fluxo ficam nas rotinas incorporadas pelo protetor. Essa distinção delimita onde a solução modifica a representação armazenada e onde modifica a forma de organizar verificações.
+
+\subsection{Como as Chaves de Cifra São Obtidas}
+
+Cada proteção recebe um valor aleatório próprio, armazenado no executável. Esse valor participa da preparação das chaves e das máscaras internas, permitindo variar a representação entre saídas. Ele não é um segredo mantido fora do arquivo.
+
+Para cifrar uma região da aplicação, o protetor combina esse valor aleatório com o endereço virtual e o tamanho da região. Acrescenta ainda um identificador que distingue a finalidade dessa derivação e aplica SHA-256 ao conjunto. O resultado é a chave usada naquela região. Assim, a chave depende tanto da proteção produzida quanto da parte do programa que será transformada.
+
+A chave do segundo estágio segue outra composição. Depois de cifrar a aplicação, o protetor calcula o hash de toda a parte do arquivo que antecede a imagem de proteção. Combina esse resumo com o mesmo valor aleatório e aplica SHA-256 novamente. A chave resultante depende, portanto, do conteúdo já preparado para distribuição.
+
+Essa ordem tem uma finalidade: a cifra da aplicação precisa estar pronta antes de se calcular a chave do segundo estágio. Se o prefixo do arquivo for alterado, a chave recuperada na inicialização também muda. As regiões restantes continuam sujeitas à assinatura de disco, apresentada na seção de anti-tamper.
+
+Uma sequência de bytes derivada da chave é combinada com os dados por XOR. Reproduzir a chave e a sequência permite recuperar o conteúdo; essa operação serve tanto à cifra quanto à restauração.
+
+\subsection{Restauração para Executar}
+
+O sistema operacional carrega o arquivo protegido, mas as regiões cifradas ainda não estão prontas para executar. O bootstrap restaura o segundo estágio em uma cópia de memória separada. Após a autenticação inicial, o segundo estágio verifica a licença e recupera as regiões da aplicação.
+
+Durante a restauração, as páginas recebem permissão de leitura e escrita. Ao terminar, retornam a leitura ou leitura e execução, conforme sua finalidade. A operação não cria páginas simultaneamente graváveis e executáveis. A região reservada a dados inicialmente zerados não é cifrada como se contivesse bytes do arquivo.
+
+A Figura~\ref{fig:estados} relaciona os estados sem confundir decifração com autorização. Recuperar bytes apenas os torna utilizáveis; a continuidade depende também das verificações de licença e integridade.
+
+\begin{figure}[htbp]
+\centering
+\fbox{\parbox{0.85\columnwidth}{\centering
+\textbf{Distribuição}\\
+Código e dados selecionados armazenados cifrados}}
+\par\smallskip $\downarrow$\par\smallskip
+\fbox{\parbox{0.85\columnwidth}{\centering
+\textbf{Inicialização}\\
+Segundo estágio restaurado e arquivo autenticado}}
+\par\smallskip $\downarrow$\par\smallskip
+\fbox{\parbox{0.85\columnwidth}{\centering
+\textbf{Autorização}\\
+Licença verificada antes da recuperação da aplicação}}
+\par\smallskip $\downarrow$\par\smallskip
+\fbox{\parbox{0.85\columnwidth}{\centering
+\textbf{Uso}\\
+Aplicação restaurada sob monitoramento}}
+\caption{Mudança de representação ao longo da execução. A cifra dificulta a leitura do arquivo; o conteúdo precisa voltar à forma executável para ser utilizado.}
+\label{fig:estados}
+\end{figure}
+
+\subsection{Fragmentação de Chaves e Strings}
+
+As chaves públicas do emissor e da integridade são divididas em fragmentos, embaralhadas e armazenadas com máscaras. Informações de reconstrução indicam como recuperar cada posição. Antes de usar uma chave, a proteção precisa remontá-la e conferir que a reconstrução está completa.
+
+A fragmentação dificulta localizar uma chave inteira, mas não altera sua natureza pública nem cria um segredo externo. O material de reconstrução continua no arquivo.
+
+Strings operacionais, como caminhos de procfs e nomes de campos consultados, também recebem máscaras. Os caminhos são recuperados apenas no momento do uso, e os buffers temporários são limpos em seguida. Certas comparações são feitas sem reconstruir uma string completa em outro local.
+
+Essas medidas reduzem pistas legíveis que poderiam indicar imediatamente as rotinas de proteção. São complementares à cifra do segundo estágio, pois as máscaras continuam presentes depois da decifração externa. A limpeza é restrita a esses buffers e não representa apagamento forense de toda a memória.
+
+\subsection{Símbolos e Metadados}
+
+Nomes de funções e informações de depuração oferecem ao analista uma descrição mais próxima do código-fonte. O protetor zera os conteúdos de seções não alocadas, incluindo símbolos estáticos e dados de depuração, e remove a tabela de seções da saída. As rotinas de proteção são incorporadas sem sua tabela de símbolos.
+
+A Tabela~\ref{tab:metadados} resume o tratamento. Informações exigidas pelo carregador ou pela aplicação são preservadas, mesmo quando também auxiliam a análise.
+
+\begin{table}[htbp]
+\centering
+\caption{Transformações e informações preservadas}
+\label{tab:metadados}
+\begin{tabular}{p{0.47\columnwidth}p{0.43\columnwidth}}
+\hline
+Elemento & Tratamento \\
+\hline
+Código e dados imutáveis selecionados & Cifrados no arquivo e restaurados em memória. \\
+Símbolos estáticos, nomes de seções e depuração não alocados & Conteúdo apagado da saída protegida. \\
+Tabela de seções & Removida das estruturas do arquivo. \\
+Símbolos e nomes exigidos pela vinculação dinâmica & Preservados para resolução de funções e dados. \\
+Estruturas de carregamento, relocações e dados de execução & Mantidos quando necessários ao funcionamento. \\
+\hline
+\end{tabular}
+\end{table}
+
+Funções exportadas e nomes usados por bibliotecas podem continuar visíveis. Preservam-se também informações necessárias a threads, restauração de pilha e tratamento de exceções. A proteção reduz metadados dispensáveis, mas não torna o executável desprovido de estrutura analisável.
+
+\subsection{Fluxo das Rotinas de Proteção}
+
+A rotina de verificação utiliza um dispatcher, isto é, um ponto de decisão que escolhe a próxima etapa a partir de um estado. As etapas continuam sendo inspeção, integridade e licença, porém os desvios reais passam por essa organização indireta. A codificação dos estados acrescenta trabalho à leitura do fluxo.
+
+Há também um predicado opaco: uma condição cujo resultado é conhecido na construção, mas é apresentada de maneira menos direta no código. Ele separa o caminho efetivo de uma rotina-isca. O objetivo é acrescentar elementos que precisam ser reconhecidos e descartados durante a análise.
+
+Essas construções pertencem às rotinas de proteção e têm complexidade limitada. Um analisador capaz de simplificar a condição pode eliminar a ambiguidade introduzida. A presença de dispatcher e isca, portanto, descreve uma técnica aplicada, sem constituir por si só uma medida de resistência à execução simbólica.
+
+\section{Integração e Condições de Uso}
+\label{sec:integracao}
+
+\subsection{Da Inicialização à Aplicação}
+
+O fluxo de liberação recupera o segundo estágio e autentica o arquivo antes de iniciá-lo. O segundo estágio verifica a licença, restaura a aplicação e inicia as verificações completas.
+
+O Algoritmo~\ref{alg:inicializacao} resume essa sequência. Qualquer falha interrompe a execução e impede as etapas seguintes. A primeira verificação completa é feita durante a inicialização; outra ocorre no monitor, que sinaliza estar pronto para continuar o acompanhamento.
+
+\begin{algorithm}[htbp]
+\caption{Inicialização e liberação da aplicação}
+\label{alg:inicializacao}
+\begin{algorithmic}[1]
+\REQUIRE Executável protegido em processo de inicialização
+\STATE Restringir despejos de memória e examinar o próprio arquivo.
+\STATE Recuperar o segundo estágio em uma cópia de memória.
+\STATE Conferir a chave pública de integridade e autenticar o arquivo.
+\STATE Iniciar o segundo estágio.
+\STATE Validar a licença incorporada.
+\STATE Restaurar o código e os dados selecionados da aplicação.
+\STATE Executar a primeira verificação completa.
+\STATE Criar o monitor e aguardar sua passagem inicial.
+\STATE Transferir o controle à entrada original da aplicação.
+\end{algorithmic}
+\end{algorithm}
+
+A autenticação inicial examina o arquivo cifrado. A verificação completa da cópia decifrada em memória ocorre quando o segundo estágio já está executando. Isso delimita a sequência efetivamente utilizada, sem pressupor uma atestação externa de cada instrução antes de sua execução.
+
+A entrada original e seu contexto são preservados. Isso permite incorporar a proteção sem acrescentar chamadas ao código-fonte da aplicação, desde que o layout permita restaurá-la no momento adequado.
+
+\subsection{Compatibilidade e Carregamento}
+\label{sec:compatibilidade}
+
+A implementação atende a executáveis ELF64 para Linux x86-64, incluindo executáveis tradicionais e variantes independentes de posição compatíveis. Ela acrescenta a imagem de proteção ao arquivo e reaproveita um cabeçalho \texttt{PT\_NOTE}, posterior aos segmentos carregáveis, para descrever o novo segmento de proteção.
+
+O suporte depende de condições que tornam a cifra e a integridade coerentes com o carregamento. O código monitorado deve ser legível e não gravável em seu estado normal. Relocações que modifiquem as regiões cifradas, mapeamentos sobrepostos e páginas com permissões conflitantes são recusados.
+
+\begin{table}[htbp]
+\centering
+\caption{Condições que delimitam a aplicação da proteção}
+\label{tab:compatibilidade}
+\begin{tabular}{p{0.30\columnwidth}p{0.60\columnwidth}}
+\hline
+Condição & Motivo \\
+\hline
+Layout ELF reconhecido & Permitir acrescentar a proteção e localizar as regiões originais. \\
+Código restaurável & Evitar alterações do carregador sobre bytes ainda cifrados. \\
+Metadados preservados & Manter vinculação, inicialização e recursos exigidos pela aplicação. \\
+Ausência de execução antecipada incompatível & Impedir que a aplicação seja chamada antes de seu código ser restaurado. \\
+Recursos do sistema disponíveis & Permitir memória protegida, monitoramento, inspeção, relógio e aleatoriedade. \\
+\hline
+\end{tabular}
+\end{table}
+
+Em programas dinâmicos, o interpretador e bibliotecas podem executar antes da entrada redirecionada ao bootstrap. Por isso, preinitializers e resolvers IFUNC da aplicação que seriam acionados antes da restauração são rejeitados. Bibliotecas que chamem a aplicação nesse intervalo também não são suportadas; essa interação não é detectada integralmente pelo protetor.
+
+Sem uma tabela de seções na entrada, o código pode continuar sendo selecionado pelos segmentos, mas dados somente leitura não são identificados por nome. A proteção aceita, portanto, um conjunto de layouts compatíveis, em vez de prometer transformação de qualquer executável ELF.
+
+\subsection{Consequências Operacionais}
+
+Atualizações da aplicação ou da licença exigem outra saída protegida. O distribuidor deve conservar o executável original e os materiais de emissão; o arquivo protegido é o artefato de distribuição.
+
+O monitor acompanha o processo em que foi criado. Não é reinstalado automaticamente em filhos produzidos por \texttt{fork} ou \texttt{vfork}, nem acompanha outro programa iniciado por \texttt{execve}. Aplicações que dependam desses comportamentos exigem considerar esse limite antes da distribuição.
+
+A execução também depende dos recursos usados pela proteção, incluindo procfs, permissões de memória, criação de threads e relógio. Um ambiente que bloqueie essas operações pode impedir o início do programa. A compatibilidade abrange, assim, tanto o arquivo preparado quanto as condições em que ele será executado.
+
+\section{Resultados e Discussão}
+\label{sec:validacao}
+
+\subsection{Objetivo e Ambiente dos Ensaios}
+
+A avaliação reúne seis testes funcionais de uma aplicação Rust e uma comparação de desempenho entre as versões original e protegida.
+
+Os ensaios de desempenho foram executados em Linux x86-64, kernel 7.2.14, com Rust 1.99.1 e OpenSSL 3.6.5. A máquina possui processador AMD Ryzen 5 2600, com 12 CPUs lógicas e aproximadamente 31 GiB de RAM. O protetor foi compilado em modo release. As chaves e a licença foram criadas temporariamente para os testes, sem utilizar materiais de emissão do desenvolvedor.
+
+A aplicação de desempenho foi otimizada e compilada como PIE. Os cenários foram inicialização, trabalho de CPU e espera de seis segundos, cada um com cinco repetições por versão: 30 execuções medidas. A ordem foi alternada entre pares, sem aquecimentos adicionais. O protocolo estima o custo local da proteção.
+
+\subsection{Verificação Funcional}
+
+Os seis testes funcionais passaram (Tabela~\ref{tab:resultados}). A suíte protegeu pelo CLI variantes da mesma aplicação com diferentes condições de carregamento: PIE, ET\_EXEC, static-PIE, relocações RELR e símbolos exportados.
+
+\begin{table}[htbp]
+\centering
+\caption{Resultados dos seis testes funcionais}
+\label{tab:resultados}
+\begin{tabular}{p{0.65\columnwidth}l}
+\hline
+Teste & Resultado \\
+\hline
+Expiração da licença durante o uso & Aprovado \\
+Execução preservada, cifra e remoção de metadados & Aprovado \\
+Recusa de adulterações em disco antes da aplicação & Aprovado \\
+Detecção de alteração em dados imutáveis na memória & Aprovado \\
+Recusa de inicialização incompatível com a restauração & Aprovado \\
+Recusa de metadados de seções inválidos & Aprovado \\
+\hline
+\end{tabular}
+\end{table}
+
+Na execução saudável, a saída protegida correspondeu à original. A aplicação também exercitou inicialização, criação de thread, tratamento de exceções e resolução de símbolos exportados, conforme a variante. Foram conferidas as permissões de código e dados após a restauração. A inspeção estática verificou a transformação das regiões de código e dados somente leitura, a ausência do marcador textual e o apagamento dos metadados selecionados.
+
+Com a licença de controle emitida pelo CLI, a aplicação completou a espera de 20~s. Com uma licença assinada pela suíte e válida por 10~s a partir da emissão, a mesma aplicação iniciou e permaneceu ativa até o último segundo autorizado. Nessa execução, o teste observou o encerramento sem sinal 689~ms após o início do primeiro segundo fora do prazo, antes do marcador de conclusão.
+
+As adulterações de disco atingiram código, dados somente leitura, segundo estágio e informações de restauração. As cópias foram recusadas antes do marcador de início da aplicação, com terminação silenciosa. No ensaio de memória, a aplicação iniciou, alterou um dado restaurado e foi encerrada antes de alcançar a conclusão prevista. Os testes verificam marcadores e ausência de terminação por sinal, pois código de saída zero isolado não distingue funcionamento normal de uma violação.
+
+Os testes de entrada incompatível confirmaram a recusa de inicialização antecipada por preinitializer ou IFUNC, e os de metadados inválidos exigiram erro sem panic nem criação de saída parcial. Esses resultados mostram o comportamento nos casos selecionados; não representam uma avaliação de toda entrada ELF possível.
+
+\subsection{Comparação de Desempenho}
+
+O cenário de inicialização mede o tempo entre a solicitação de criação do processo e o recebimento de um marcador emitido no início da aplicação. Inclui carregamento, verificações iniciais e comunicação pelo pipe. A carga de CPU executa 80 milhões de atualizações aritméticas determinísticas, permitindo comparar o tempo total para o mesmo resultado.
+
+No cenário prolongado, a aplicação aguarda seis segundos enquanto o monitor permanece ativo. Compara-se o consumo total de CPU, somando usuário e sistema de todas as threads, obtido por \texttt{wait4}. Essa medida inclui a inicialização e não isola o custo de uma passagem do monitor. Os marcadores de início e conclusão foram observados nas duas versões, e os resultados determinísticos coincidiram.
+
+A Tabela~\ref{tab:desempenho} apresenta as medianas das cinco repetições. Todas as medidas estão em milissegundos, mas representam grandezas diferentes: latência até o marcador, duração total da carga ou CPU efetivamente consumida.
+
+\begin{table}[htbp]
+\centering
+\caption{Comparação exploratória de desempenho, em ms}
+\label{tab:desempenho}
+\begin{tabular}{p{0.47\columnwidth}rr}
+\hline
+Cenário e medida & Original & Protegido \\
+\hline
+Inicialização: tempo até o marcador & 0,86 & 40,24 \\
+CPU: tempo total da execução & 256,90 & 292,17 \\
+Espera de 6 s: CPU total consumida & 1,17 & 72,91 \\
+\hline
+\end{tabular}
+\end{table}
+
+A inicialização passou de 0,86 para 40,24 ms. Na carga de CPU, o tempo total passou de 256,90 para 292,17 ms. O acréscimo observado em ambos os cenários é compatível com o trabalho adicional realizado antes da liberação da aplicação, embora o ensaio não separe cada operação da proteção.
+
+Na espera de seis segundos, a CPU consumida passou de 1,17 para 72,91 ms. Esse valor não é o tempo de espera: indica o processamento realizado durante o ciclo completo, incluindo as verificações. As execuções saudáveis concluíram, sem que esse resultado estabeleça uma taxa geral de falsos positivos.
+
+O arquivo original tinha 458.128 bytes e o protegido, 475.136 bytes, com acréscimo de 17.008 bytes (3,71\%). O tamanho é uma comparação direta dos artefatos, não uma estimativa para qualquer programa. Como a remoção de metadados zera conteúdos sem necessariamente compactá-los, o aumento relativo depende da entrada.
+
+\subsection{Alcance dos Resultados}
+
+Os testes sustentam a preservação funcional e a resposta às adulterações selecionadas. As medidas de desempenho acrescentam uma estimativa inicial do custo da proteção na aplicação avaliada. Cinco repetições permitem resumir essas observações, mas não estabelecem significância estatística nem generalização para outras aplicações ou máquinas.
+
+A estação permaneceu em uso geral, sem isolamento de frequência, cache ou escalonamento. A comparação não pretende atribuir todo o tempo adicional a um único componente. A avaliação não abrangeu depuração, extração de memória ou remoção integral do DRM.
+
+As conclusões se restringem aos cenários realizados. Outras aplicações e ambientes podem aprofundar o estudo. As referências de confiança e o material de derivação continuam no executável, e o código restaurado permanece observável em memória.
+
+\section{Conclusão}
+\label{sec:conclusao}
+
+O trabalho explorou métodos tradicionais de DRM no contexto de executáveis ELF em ambientes Unix, por meio do ELFheim para Linux x86-64. A solução reúne licenciamento, anti-tamper e ofuscação em um processo de proteção offline para executáveis compatíveis. A licença estabelece a autorização e seu período de validade. O anti-tamper acompanha o arquivo e regiões da memória. A ofuscação altera a representação de código, chaves e metadados para dificultar sua identificação.
+
+A integração depende de duas decisões centrais: manter referências distintas para o arquivo cifrado e a memória restaurada e liberar a aplicação somente após as verificações iniciais e a prontidão do monitor. Isso permite combinar recuperação do código, autorização e acompanhamento sem exigir alterações no código-fonte da aplicação.
+
+Nos ensaios, a aplicação preservou o comportamento esperado com licença válida e encerrou após o vencimento durante o uso. A proteção detectou as adulterações aplicadas. A comparação exploratória estimou o custo de inicialização e execução nas cargas selecionadas. Os resultados mostram a aplicação integrada de técnicas tradicionais de DRM ao contexto de executáveis ELF em Linux x86-64. A resistência à engenharia reversa e à substituição integral do verificador permanece uma questão de avaliação.
+
+Como aprofundamentos, podem-se explorar outras aplicações e ambientes, revisar independentemente a criptografia e realizar ensaios de depuração, extração e remoção da proteção. Novas políticas de licença, suporte a processos descendentes e ampliação de compatibilidade exigem decisões próprias de projeto.
+
+\bibliographystyle{IEEEtran}
+\bibliography{referencias}
+
+\end{document}
