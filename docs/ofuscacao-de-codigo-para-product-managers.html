@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>ELFheim — Ofuscação de Código para Product Managers</title>
+<style>
+@page { size: A4; margin: 2cm 1.8cm; }
+body { font-family: "Liberation Sans", Arial, sans-serif; color: #20252b; font-size: 10.5pt; line-height: 1.45; max-width: 18cm; margin: 0 auto; }
+h1, h2, h3 { color: #17253a; page-break-after: avoid; }
+h1 { font-size: 25pt; line-height: 1.15; margin-bottom: 0.6cm; }
+h2 { font-size: 16pt; border-bottom: 1px solid #bdc8d6; padding-bottom: 0.12cm; margin-top: 0.8cm; }
+h3 { font-size: 12.5pt; margin-top: 0.55cm; }
+p { margin: 0.2cm 0; text-align: justify; }
+ul, ol { margin: 0.2cm 0 0.3cm 0.75cm; }
+li { margin: 0.08cm 0; }
+table { width: 100%; border-collapse: collapse; margin: 0.35cm 0 0.5cm; page-break-inside: avoid; }
+th { background: #263c59; color: white; text-align: left; }
+th, td { border: 1px solid #aeb9c7; padding: 0.16cm 0.2cm; vertical-align: top; }
+tr:nth-child(even) td { background: #f2f5f8; }
+code, pre { font-family: "Liberation Mono", "DejaVu Sans Mono", monospace; }
+code { color: #173f65; }
+pre { background: #eef2f6; border-left: 4px solid #315b80; padding: 0.25cm 0.35cm; white-space: pre-wrap; page-break-inside: avoid; font-size: 9.5pt; }
+.cover { text-align: center; padding-top: 5cm; }
+.cover p { text-align: center; }
+.subtitle { font-size: 15pt; color: #4c5d70; margin-bottom: 2cm; }
+.lead { font-size: 12pt; color: #384a5d; }
+.note { background: #edf5fb; }
+.warning { background: #fff6e3; }
+.small { font-size: 9pt; }
+</style>
+</head>
+<body>
+<section class="cover">
+  <h1>ELFheim</h1>
+  <p class="subtitle">Fluxo de Ofuscação de Código e Dados</p>
+  <p>Uma explicação de produto sobre cifra do runtime, fragmentação de chaves, strings mascaradas, fluxo de controle e limites da ofuscação.</p>
+  <p style="text-align: center; color: #526273; margin-top: 3cm">Documento para Product Managers<br>12 de outubro de 2026</p>
+</section>
+
+<h2 style="page-break-before: always">Visão executiva</h2>
+<p class="lead">A ofuscação do ELFheim não pretende tornar o software impossível de analisar. Ela busca aumentar o tempo e o esforço necessários para localizar, compreender e modificar as rotinas de proteção.</p>
+
+<p>O sistema combina cinco técnicas principais:</p>
+<ol>
+  <li>cifra do segundo estágio do runtime;</li>
+  <li>fragmentação e embaralhamento das chaves públicas;</li>
+  <li>mascaramento de strings sensíveis;</li>
+  <li>ofuscação localizada do fluxo de verificação;</li>
+  <li>remoção natural dos símbolos do runtime assembly.</li>
+</ol>
+
+<table><tbody><tr><td class="note" style="text-align: center">
+  <strong>Runtime assembly é compilado</strong><br>↓<br>
+  <strong>Dados específicos da proteção são gerados</strong><br>↓<br>
+  <strong>Chaves são fragmentadas e strings são mascaradas</strong><br>↓<br>
+  <strong>Segundo estágio é cifrado</strong><br>↓<br>
+  <strong>Imagem é assinada e incorporada ao ELF</strong><br>↓<br>
+  <strong>Em runtime: decifrar → autenticar → executar</strong>
+</td></tr></tbody></table>
+
+<table><tbody><tr><td class="warning"><strong>Limite essencial:</strong> a implementação não transforma as instruções do aplicativo original. A ofuscação descrita aqui pertence ao runtime assembly e aos dados acrescentados pelo ELFheim.</td></tr></tbody></table>
+
+<h2>1. O que ofuscação significa neste produto</h2>
+<p>Ofuscar significa preservar o comportamento funcional enquanto se torna mais difícil entender como esse comportamento é implementado.</p>
+<p>No ELFheim, a ofuscação serve principalmente para dificultar perguntas como:</p>
+<ul>
+  <li>onde está o validador de licença?</li>
+  <li>onde estão as chaves públicas?</li>
+  <li>qual bloco verifica o arquivo ou a memória?</li>
+  <li>quais strings revelam o uso de <code>/proc</code>?</li>
+  <li>qual desvio leva ao encerramento?</li>
+</ul>
+
+<h3>Ofuscação, criptografia e integridade</h3>
+<table>
+  <thead><tr><th>Conceito</th><th>Papel</th></tr></thead>
+  <tbody>
+    <tr><td>Ofuscação</td><td>Dificulta encontrar e compreender a lógica.</td></tr>
+    <tr><td>Cifra</td><td>Impede leitura direta do segundo estágio enquanto está armazenado.</td></tr>
+    <tr><td>Integridade</td><td>Detecta alterações no conteúdo protegido.</td></tr>
+  </tbody>
+</table>
+<p>As três camadas se complementam. Ofuscação sem integridade pode ser removida; integridade sem ofuscação pode deixar o verificador muito evidente; cifra sem autenticação não garante que o conteúdo não foi adulterado.</p>
+
+<h2>2. Escopo real da ofuscação</h2>
+<h3>2.1 O que é ofuscado</h3>
+<ul>
+  <li>o segundo estágio do runtime ELFheim;</li>
+  <li>o validador de licença;</li>
+  <li>o monitor periódico;</li>
+  <li>a lógica anti-debug;</li>
+  <li>as chaves públicas incorporadas;</li>
+  <li>strings usadas para acessar e inspecionar <code>/proc</code>;</li>
+  <li>parte do fluxo de controle da verificação completa.</li>
+</ul>
+
+<h3>2.2 O que não é ofuscado</h3>
+<ul>
+  <li>as instruções originais do aplicativo;</li>
+  <li>os símbolos que já existiam no ELF original;</li>
+  <li>bibliotecas compartilhadas externas;</li>
+  <li>código JIT produzido durante a execução;</li>
+  <li>todo o bootstrap necessário para iniciar a decifração.</li>
+</ul>
+
+<p>O ELFheim acrescenta uma camada protegida ao executável. Ele não funciona como um ofuscador geral que reescreve todas as funções do produto.</p>
+
+<h2>3. Fase de compilação do runtime</h2>
+<p>As rotinas de segurança são escritas em assembly x86-64. Durante o build do ELFheim:</p>
+<ol>
+  <li><code>entry.S</code> inclui SHA-256, RSA, autenticação, runtime e anti-debug;</li>
+  <li>GNU Assembler produz um objeto;</li>
+  <li>GNU linker aplica um layout específico;</li>
+  <li>a saída é convertida em uma imagem binária bruta chamada <code>stub.bin</code>;</li>
+  <li>essa imagem é incorporada ao CLI Rust.</li>
+</ol>
+
+<h3>3.1 Separação em dois estágios</h3>
+<table>
+  <thead><tr><th>Estágio</th><th>Conteúdo</th><th>Estado no arquivo</th></tr></thead>
+  <tbody>
+    <tr><td>Bootstrap</td><td>Inicialização, decifração, SHA-256, RSA e autenticação inicial.</td><td>Permanece em claro.</td></tr>
+    <tr><td>Segundo estágio</td><td>Validador, monitor, verificações periódicas e anti-debug.</td><td>É cifrado durante <code>protect</code>.</td></tr>
+  </tbody>
+</table>
+<p>O bootstrap precisa permanecer legível pela CPU para iniciar a decifração. Cifrá-lo exigiria outro bootstrap equivalente em claro.</p>
+
+<h3>3.2 Ausência de símbolos do runtime</h3>
+<p>O linker produz uma imagem binária bruta. Nomes usados no código-fonte, como nomes de funções e labels assembly, não são incorporados como uma tabela de símbolos ELF do runtime.</p>
+<p>Isso dificulta a navegação inicial, mas não remove símbolos que já existam no aplicativo original e não impede que ferramentas atribuam novos nomes durante a análise.</p>
+
+<h2>4. Variação por executável protegido</h2>
+<p>Cada chamada de <code>protect</code> gera novos valores aleatórios:</p>
+<ul>
+  <li><code>x1</code>, com 32 bytes;</li>
+  <li>um novo par RSA de integridade;</li>
+  <li>nova divisão das chaves em fragmentos;</li>
+  <li>nova ordem dos fragmentos;</li>
+  <li>novos preenchimentos aleatórios entre fragmentos.</li>
+</ul>
+
+<p>Como consequência, duas proteções do mesmo aplicativo e da mesma licença não precisam produzir arquivos idênticos.</p>
+
+<table><tbody><tr><td class="note"><strong>Tipo de diversidade implementada:</strong> os dados e seus layouts variam por proteção. A estrutura das rotinas assembly e o formato geral do runtime permanecem fixos.</td></tr></tbody></table>
+
+<p>Isso é diferente de um sistema que gera um novo grafo de controle ou novas instruções para cada build.</p>
+
+<h2>5. Fragmentação das chaves públicas</h2>
+<p>O ELFheim precisa incorporar duas chaves públicas:</p>
+<ul>
+  <li>a chave do desenvolvedor, que valida licenças;</li>
+  <li>a chave de integridade, que valida o arquivo e a memória.</li>
+</ul>
+
+<p>Cada chave ocupa 264 bytes. Em vez de armazená-la continuamente, o protetor:</p>
+<ol>
+  <li>divide a chave em fragmentos normalmente entre 16 e 32 bytes;</li>
+  <li>embaralha a ordem dos fragmentos;</li>
+  <li>insere entre 16 e 80 bytes aleatórios antes de cada fragmento;</li>
+  <li>aplica XOR aos bytes usando <code>x1</code>;</li>
+  <li>ofusca offset, tamanho e destino com XOR e rotações.</li>
+</ol>
+
+<table><tbody><tr><td class="note" style="text-align: center">
+  <strong>Chave pública contínua</strong><br>↓<br>
+  <strong>Fragmentos de tamanhos variáveis</strong><br>↓<br>
+  <strong>Ordem embaralhada</strong><br>↓<br>
+  <strong>Preenchimentos aleatórios</strong><br>↓<br>
+  <strong>Bytes mascarados + tabela codificada</strong>
+</td></tr></tbody></table>
+
+<h3>O que essa técnica entrega?</h3>
+<p>Ela evita que a chave apareça como um bloco RSA óbvio e contíguo. Um analista precisa localizar a tabela, entender sua codificação, encontrar os fragmentos e remontar a sequência correta.</p>
+
+<h3>O que ela não entrega?</h3>
+<p>A chave pública não se torna secreta. O runtime possui o algoritmo e os dados necessários para reconstruí-la. Um analista que compreenda o formato também pode reproduzir esse processo.</p>
+
+<h2>6. Mascaramento das strings</h2>
+<p>Quatro strings reveladoras são protegidas individualmente:</p>
+<ul>
+  <li><code>/proc/self/exe</code>;</li>
+  <li><code>/proc/self/task</code>;</li>
+  <li><code>status</code>;</li>
+  <li><code>TracerPid:</code>.</li>
+</ul>
+
+<p>Cada byte é armazenado com XOR contra um byte correspondente de <code>x1</code>. Dessa forma, uma busca simples por essas strings no arquivo não encontra seus textos completos.</p>
+
+<h3>Uso temporário</h3>
+<p>Quando um caminho é necessário, ele é reconstruído em um buffer temporário na pilha, usado na syscall e limpo logo depois. O texto <code>TracerPid:</code> é comparado byte por byte, sem criar uma segunda cópia completa.</p>
+
+<h3>Duas camadas para parte das strings</h3>
+<p>As strings localizadas no segundo estágio recebem:</p>
+<ol>
+  <li>máscara individual com <code>x1</code>;</li>
+  <li>cifra externa aplicada a todo o estágio.</li>
+</ol>
+<p>Quando o estágio é decifrado, a máscara individual ainda permanece. A string só aparece em claro durante seu uso.</p>
+
+<table><tbody><tr><td class="warning"><strong>Limite:</strong> a string pode ser observada no instante em que é usada. A técnica reduz sua exposição permanente, mas não promete sigilo absoluto em runtime ou apagamento forense.</td></tr></tbody></table>
+
+<h2>7. Cifra do segundo estágio</h2>
+<p>Depois que a imagem contém código, licença, chaves fragmentadas, tabelas e strings mascaradas, o protetor deriva uma chave para cifrar o segundo estágio.</p>
+
+<pre>K = SHA256(x1 || SHA256(prefixo do arquivo))</pre>
+
+<p>O prefixo inclui o executável original, seus cabeçalhos já atualizados e o alinhamento anterior à imagem injetada. A partir de <code>K</code>, o protetor gera blocos de fluxo e aplica XOR à região protegida.</p>
+
+<h3>Conteúdo escondido em disco</h3>
+<ul>
+  <li>validador de licença;</li>
+  <li>monitor periódico;</li>
+  <li>anti-debug;</li>
+  <li>dispatcher de verificações;</li>
+  <li>licença e tabelas de chaves;</li>
+  <li>strings do segundo estágio, já mascaradas individualmente.</li>
+</ul>
+
+<h3>Vínculo com o arquivo</h3>
+<p>Como a chave depende do prefixo, alterações nessa parte do arquivo modificam a decifração. A assinatura de integridade fornece a autenticação criptográfica do resultado final.</p>
+
+<table><tbody><tr><td class="warning"><strong>Limite:</strong> <code>x1</code>, o algoritmo e o prefixo estão distribuídos no próprio arquivo. A cifra dificulta inspeção direta, mas não garante sigilo contra alguém que compreenda o formato e reproduza a derivação.</td></tr></tbody></table>
+
+<h2>8. Ofuscação do fluxo de controle</h2>
+<p>A rotina central <code>verify_all</code> não chama simplesmente uma lista linear de funções. Ela usa um dispatcher com estados que representam:</p>
+<ul>
+  <li>anti-debug;</li>
+  <li>validação da chave de integridade;</li>
+  <li>integridade do arquivo;</li>
+  <li>integridade da memória;</li>
+  <li>licença;</li>
+  <li>conclusão.</li>
+</ul>
+
+<h3>Estados codificados</h3>
+<p>Antes de ser armazenado, cada estado é combinado com <code>x1</code> e passa por uma rotação de bits. O dispatcher precisa desfazer essas operações para descobrir qual bloco executar.</p>
+
+<table><tbody><tr><td class="note" style="text-align: center">
+  <strong>Estado lógico</strong><br>↓<br>
+  <strong>XOR com valor específico da proteção</strong><br>↓<br>
+  <strong>Rotação de bits</strong><br>↓<br>
+  <strong>Estado armazenado</strong><br>↓<br>
+  <strong>Dispatcher desfaz a codificação e seleciona o bloco</strong>
+</td></tr></tbody></table>
+
+<p>Isso é uma forma localizada de achatamento de fluxo. Ela afeta a cadeia principal de verificações, não todas as funções do runtime nem todo o aplicativo.</p>
+
+<h2>9. Predicado opaco e código-isca</h2>
+<p>O dispatcher contém uma condição construída a partir de uma identidade matemática: o produto de dois inteiros consecutivos é sempre par.</p>
+<p>Para uma leitura superficial, o código parece escolher entre um caminho real e uma verificação alternativa. Na execução normal, a identidade sempre conduz ao caminho real.</p>
+
+<h3>Rotina-isca</h3>
+<p>O ramo inacessível chama <code>decoy_signature</code>, que realiza XOR, rotação, multiplicação e comparação, parecendo uma validação significativa.</p>
+<p>Seu objetivo é criar uma pista falsa e exigir que o analista prove qual caminho é realmente alcançável.</p>
+
+<table><tbody><tr><td class="warning"><strong>Limite:</strong> existe um predicado opaco explícito e uma rotina-isca concreta. Não há um gerador de dezenas de caminhos falsos, e a identidade pode ser simplificada por análise algébrica ou ferramentas avançadas.</td></tr></tbody></table>
+
+<h2>10. Constantes e dados aleatórios</h2>
+<p>Algumas constantes aparecem indiretamente. Por exemplo, o limiar temporal é obtido por uma operação aritmética em vez de estar escrito apenas como seu valor final.</p>
+<p>As tabelas de fragmentos usam máscaras e rotações, e os estados do dispatcher também são codificados.</p>
+
+<h3>O que não deve ser confundido</h3>
+<p>Os bytes aleatórios colocados entre fragmentos de chave são preenchimento de dados. Eles não são instruções executáveis e não representam código morto.</p>
+<p>Também não existe uma passagem geral que substitua todas as constantes do runtime ou do aplicativo por expressões complexas.</p>
+
+<h2>11. Ordem completa durante <code>protect</code></h2>
+<ol>
+  <li>Carregar a imagem assembly já compilada.</li>
+  <li>Gerar <code>x1</code> e o par RSA de integridade.</li>
+  <li>Acrescentar descritores, licença e dados auxiliares.</li>
+  <li>Fragmentar e embaralhar as duas chaves públicas.</li>
+  <li>Preencher o cabeçalho com offsets e parâmetros.</li>
+  <li>Mascarar as quatro strings sensíveis.</li>
+  <li>Injetar a imagem no ELF e redirecionar o entry point.</li>
+  <li>Calcular a assinatura da representação decifrada em memória.</li>
+  <li>Derivar <code>K</code> e cifrar o segundo estágio.</li>
+  <li>Calcular a assinatura do arquivo já cifrado.</li>
+  <li>Gravar as assinaturas e produzir o executável final.</li>
+</ol>
+
+<p>A assinatura de memória é calculada antes da cifra porque representa o runtime que existirá depois da decifração. A assinatura de disco é calculada depois porque representa o arquivo distribuído.</p>
+
+<h2>12. Fluxo inverso durante a execução</h2>
+<ol>
+  <li>O bootstrap em claro recebe controle.</li>
+  <li>Reconstrói temporariamente o caminho de <code>/proc/self/exe</code>.</li>
+  <li>Abre e mapeia o próprio arquivo.</li>
+  <li>Recalcula a chave <code>K</code>.</li>
+  <li>Copia a imagem para memória gravável.</li>
+  <li>Decifra o segundo estágio nessa cópia.</li>
+  <li>Reconstrói a chave pública de integridade.</li>
+  <li>Autentica o arquivo e muda a cópia para RX.</li>
+  <li>Executa o dispatcher e as verificações periódicas.</li>
+  <li>Reconstrói chaves e strings somente quando necessário.</li>
+</ol>
+
+<table><tbody><tr><td class="note" style="text-align: center"><strong>Em disco: segundo estágio cifrado</strong><br>↓<br><strong>Em área temporária RW: cópia decifrada</strong><br>↓<br><strong>Após autenticação: cópia RX</strong><br>↓<br><strong>Execução das rotinas de segurança</strong></td></tr></tbody></table>
+
+<h2>13. O que varia e o que permanece reconhecível</h2>
+<table>
+  <thead><tr><th>Varia por proteção</th><th>Permanece estruturalmente estável</th></tr></thead>
+  <tbody>
+    <tr><td><code>x1</code></td><td>Formato <code>ELFHRUN4</code></td></tr>
+    <tr><td>Par RSA de integridade</td><td>Estrutura do bootstrap</td></tr>
+    <tr><td>Fragmentação e ordem das chaves</td><td>Algoritmo de reconstrução</td></tr>
+    <tr><td>Preenchimentos aleatórios</td><td>Algoritmo de cifra</td></tr>
+    <tr><td>Estados armazenados após codificação</td><td>Estados lógicos e sequência de verificações</td></tr>
+    <tr><td>Resultado cifrado</td><td>Estrutura das rotinas assembly</td></tr>
+  </tbody>
+</table>
+
+<p>Essa combinação evita arquivos byte a byte idênticos, mas ainda deixa uma assinatura arquitetural que um analista experiente pode reconhecer.</p>
+
+<h2>14. Matriz de capacidades</h2>
+<table class="small">
+  <thead><tr><th>Capacidade</th><th>Situação</th></tr></thead>
+  <tbody>
+    <tr><td>Cifrar o validador e o monitor no arquivo</td><td>Sim</td></tr>
+    <tr><td>Fragmentar e embaralhar chaves públicas</td><td>Sim</td></tr>
+    <tr><td>Mascarar strings sensíveis</td><td>Sim</td></tr>
+    <tr><td>Reconstruir strings somente durante o uso</td><td>Sim</td></tr>
+    <tr><td>Codificar estados do fluxo de verificação</td><td>Sim</td></tr>
+    <tr><td>Incluir predicado opaco e rotina-isca</td><td>Sim, de forma localizada</td></tr>
+    <tr><td>Variar dados e layout de fragmentos por proteção</td><td>Sim</td></tr>
+    <tr><td>Remover nomes das rotinas assembly injetadas</td><td>Sim, pela saída binária bruta</td></tr>
+    <tr><td>Ofuscar instruções do aplicativo original</td><td>Não</td></tr>
+    <tr><td>Remover símbolos do aplicativo original</td><td>Não</td></tr>
+    <tr><td>Aplicar flattening em todas as funções</td><td>Não</td></tr>
+    <tr><td>Gerar múltiplos blocos falsos aleatórios</td><td>Não</td></tr>
+    <tr><td>Ocultar todas as constantes</td><td>Não</td></tr>
+    <tr><td>Garantir segredo contra análise dedicada</td><td>Não</td></tr>
+    <tr><td>Resistência medida contra desofuscadores</td><td>Ainda não avaliada</td></tr>
+  </tbody>
+</table>
+
+<h2>15. Implicações para produto e roadmap</h2>
+<h3>15.1 Valor entregue hoje</h3>
+<p>A implementação eleva a barreira para análise oportunista: strings não aparecem diretamente, chaves não estão contíguas, o validador não está legível em disco e o fluxo principal exige reconstrução.</p>
+
+<h3>15.2 Adversário dedicado</h3>
+<p>Um analista experiente pode observar o bootstrap, reproduzir a derivação, extrair a cópia decifrada e reconstruir chaves e estados. A ofuscação aumenta esforço; não elimina a possibilidade de engenharia reversa.</p>
+
+<h3>15.3 Próximas decisões possíveis</h3>
+<ul>
+  <li>medir tempo real de análise com e sem cada camada;</li>
+  <li>variar também a estrutura do código entre proteções;</li>
+  <li>avaliar transformações do aplicativo original como um produto separado;</li>
+  <li>ampliar predicados e iscas apenas se o custo justificar a complexidade;</li>
+  <li>testar ferramentas de desmontagem, execução simbólica e desofuscação;</li>
+  <li>medir impacto em tamanho, inicialização e manutenção.</li>
+</ul>
+
+<h2>Conclusão</h2>
+<p>O fluxo de ofuscação do ELFheim é uma composição de etapas, não um único algoritmo. O runtime nasce como assembly sem tabela de símbolos, recebe dados aleatórios e fragmentados, tem strings mascaradas, é cifrado como segundo estágio e inclui um dispatcher com estado codificado, um predicado opaco e uma rotina-isca.</p>
+
+<table>
+  <thead><tr><th>Camada</th><th>Efeito principal</th></tr></thead>
+  <tbody>
+    <tr><td>Imagem binária bruta</td><td>Remove nomes de desenvolvimento do runtime.</td></tr>
+    <tr><td>Fragmentação</td><td>Dificulta localizar e reconhecer chaves públicas.</td></tr>
+    <tr><td>Strings mascaradas</td><td>Reduz indicadores textuais permanentes.</td></tr>
+    <tr><td>Cifra do estágio</td><td>Impede desmontagem direta da maior parte do runtime em disco.</td></tr>
+    <tr><td>Dispatcher e isca</td><td>Dificultam a compreensão imediata da sequência de verificações.</td></tr>
+    <tr><td>Integridade</td><td>Detecta alterações feitas durante tentativas de remoção.</td></tr>
+  </tbody>
+</table>
+
+<p>A promessa adequada para o produto é:</p>
+<table><tbody><tr><td class="note" style="text-align: center"><strong>As rotinas e os dados de segurança não são apresentados de forma direta no executável; sua recuperação exige compreender e reproduzir várias camadas coordenadas. Isso aumenta o custo de análise, mas não constitui garantia de sigilo ou impossibilidade de remoção.</strong></td></tr></tbody></table>
+</body>
+</html>

@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>ELFheim — Anti-Tamper para Product Managers</title>
+<style>
+@page { size: A4; margin: 2cm 1.8cm; }
+body { font-family: "Liberation Sans", Arial, sans-serif; color: #20252b; font-size: 10.5pt; line-height: 1.45; max-width: 18cm; margin: 0 auto; }
+h1, h2, h3 { color: #17253a; page-break-after: avoid; }
+h1 { font-size: 25pt; line-height: 1.15; margin-bottom: 0.6cm; }
+h2 { font-size: 16pt; border-bottom: 1px solid #bdc8d6; padding-bottom: 0.12cm; margin-top: 0.8cm; }
+h3 { font-size: 12.5pt; margin-top: 0.55cm; }
+p { margin: 0.2cm 0; text-align: justify; }
+ul, ol { margin: 0.2cm 0 0.3cm 0.75cm; }
+li { margin: 0.08cm 0; }
+table { width: 100%; border-collapse: collapse; margin: 0.35cm 0 0.5cm; page-break-inside: avoid; }
+th { background: #263c59; color: white; text-align: left; }
+th, td { border: 1px solid #aeb9c7; padding: 0.16cm 0.2cm; vertical-align: top; }
+tr:nth-child(even) td { background: #f2f5f8; }
+code, pre { font-family: "Liberation Mono", "DejaVu Sans Mono", monospace; }
+code { color: #173f65; }
+pre { background: #eef2f6; border-left: 4px solid #315b80; padding: 0.25cm 0.35cm; white-space: pre-wrap; page-break-inside: avoid; font-size: 9.5pt; }
+.cover { text-align: center; padding-top: 5cm; }
+.cover p { text-align: center; }
+.subtitle { font-size: 15pt; color: #4c5d70; margin-bottom: 2cm; }
+.lead { font-size: 12pt; color: #384a5d; }
+.note { background: #edf5fb; }
+.warning { background: #fff6e3; }
+.danger { background: #fbecec; }
+.small { font-size: 9pt; }
+</style>
+</head>
+<body>
+<section class="cover">
+  <h1>ELFheim</h1>
+  <p class="subtitle">Anti-Tamper e Proteção em Runtime</p>
+  <p>Uma explicação de produto sobre integridade, anti-debug, monitoramento contínuo, resposta a violações e limites da proteção.</p>
+  <p style="text-align: center; color: #526273; margin-top: 3cm">Documento para Product Managers<br>27 de setembro de 2026</p>
+</section>
+
+<h2 style="page-break-before: always">Visão executiva</h2>
+<p class="lead">O anti-tamper do ELFheim tenta responder continuamente a uma pergunta: “o programa que está rodando ainda é a versão que nós protegemos?”</p>
+<p>Ele não impede fisicamente que alguém copie, abra ou modifique o executável. Seu papel é tornar alterações detectáveis, aumentar o custo de análise e encerrar o programa quando uma violação é observada.</p>
+
+<table><tbody><tr><td class="note" style="text-align: center">
+  <strong>Executável original</strong><br>↓<br>
+  <strong>ELFheim cria referências criptográficas</strong><br>↓<br>
+  <strong>Runtime protegido é incorporado ao arquivo</strong><br>↓<br>
+  <strong>Na execução: arquivo → memória → ambiente → licença</strong><br>↓<br>
+  <strong>Monitor repete as verificações</strong><br>↓<br>
+  <strong>Violação detectada → processo inteiro encerrado</strong>
+</td></tr></tbody></table>
+
+<h3>Três conceitos diferentes</h3>
+<table>
+  <thead><tr><th>Camada</th><th>Objetivo</th></tr></thead>
+  <tbody>
+    <tr><td>Anti-tamper</td><td>Detectar mudanças no arquivo e no código carregado em memória.</td></tr>
+    <tr><td>Anti-debug</td><td>Detectar sinais de inspeção dinâmica por um depurador ou instrumentação intensa.</td></tr>
+    <tr><td>Ofuscação</td><td>Dificultar a localização e a compreensão das rotinas de proteção.</td></tr>
+  </tbody>
+</table>
+<p>Essas camadas se apoiam, mas não são equivalentes. Cifrar ou esconder uma rotina não comprova sua integridade; detectar uma alteração também não impede que um atacante tente remover o detector.</p>
+
+<h2>1. O problema de produto que o anti-tamper enfrenta</h2>
+<p>Depois que um software é entregue, o cliente controla a máquina em que ele será executado. Um analista pode copiar o arquivo, comparar versões, alterar bytes, inserir breakpoints, observar a memória ou tentar pular a validação de licença.</p>
+<p>O ELFheim assume esse cenário local e tenta detectar quatro classes principais de intervenção:</p>
+<ul>
+  <li>alteração do arquivo protegido;</li>
+  <li>alteração do código em memória;</li>
+  <li>substituição de chaves, licença ou dados do runtime;</li>
+  <li>execução sob depuração ou instrumentação suspeita.</li>
+</ul>
+
+<table><tbody><tr><td class="warning"><strong>Posicionamento correto:</strong> anti-tamper não significa inviolabilidade. É uma camada de detecção e aumento de custo. Como toda a proteção é executada na máquina do usuário, um adversário suficientemente capaz pode tentar remover a cadeia inteira.</td></tr></tbody></table>
+
+<h2>2. O que acontece durante a proteção</h2>
+<p>O anti-tamper começa no comando <code>protect</code>, antes de o cliente receber o executável.</p>
+
+<h3>2.1 Seleção de executáveis compatíveis</h3>
+<p>O ELFheim rejeita layouts que tornariam a comparação de memória ambígua. Em particular, o código executável precisa ser legível, não gravável e não pode depender de relocações que modifiquem suas instruções.</p>
+<p>Essa restrição permite que o sistema tenha uma referência estável do código esperado.</p>
+
+<h3>2.2 Identidade exclusiva da proteção</h3>
+<p>Para cada saída protegida, o ELFheim gera:</p>
+<ul>
+  <li>um valor aleatório de 32 bytes, chamado <code>x1</code>;</li>
+  <li>um novo par RSA-2048 destinado à integridade.</li>
+</ul>
+<p>A chave privada de integridade assina as referências do arquivo e da memória. Depois da construção, ela é descartada. Somente a chave pública necessária para verificação permanece no produto.</p>
+
+<h3>2.3 Duas fotografias de referência</h3>
+<table>
+  <thead><tr><th>Referência</th><th>O que representa</th></tr></thead>
+  <tbody>
+    <tr><td>Assinatura de disco</td><td>Uma fotografia criptográfica do arquivo protegido, incluindo o runtime ainda cifrado.</td></tr>
+    <tr><td>Assinatura de memória</td><td>Uma fotografia criptográfica dos segmentos executáveis originais e da imagem ELFheim decifrada.</td></tr>
+  </tbody>
+</table>
+<p>Uma fotografia criptográfica não armazena uma cópia do conteúdo. Ela produz um resumo que muda quando qualquer byte coberto muda. A assinatura RSA comprova qual resumo foi produzido na construção oficial.</p>
+
+<h3>2.4 Normalização das próprias assinaturas</h3>
+<p>As assinaturas fazem parte do arquivo que elas protegem. Para evitar um ciclo impossível, os espaços reservados às duas assinaturas são tratados como zeros durante o cálculo. A mesma convenção é usada na construção e na verificação.</p>
+
+<h2>3. Cifra e ocultação do runtime</h2>
+<p>O segundo estágio da proteção — que contém monitor, validador de licença, verificações periódicas e anti-debug — é armazenado cifrado no arquivo.</p>
+<p>A chave de decifração depende de <code>x1</code> e de um resumo do conteúdo anterior à região injetada. Alterar esse prefixo muda a chave derivada e faz o runtime decifrar incorretamente.</p>
+
+<h3>O que permanece em claro?</h3>
+<p>Um pequeno bootstrap precisa permanecer executável para iniciar o processo. Ele contém as rotinas mínimas para:</p>
+<ul>
+  <li>abrir o próprio executável;</li>
+  <li>derivar a chave de decifração;</li>
+  <li>criar uma cópia temporária do runtime;</li>
+  <li>decifrar e autenticar essa cópia;</li>
+  <li>transferir o controle ao segundo estágio.</li>
+</ul>
+<p>Não seria possível cifrar absolutamente tudo sem manter algum componente equivalente em claro para iniciar a decifração.</p>
+
+<h3>Ofuscação adicional</h3>
+<p>As chaves públicas são fragmentadas e embaralhadas. Strings sensíveis, como caminhos em <code>/proc</code>, permanecem mascaradas e só são reconstruídas temporariamente durante o uso. O fluxo de verificações usa estados codificados e inclui uma rotina-isca.</p>
+<p>Essas medidas dificultam análise, mas não constituem a raiz de confiança. A confiança vem das assinaturas e das comparações de integridade.</p>
+
+<h2>4. O bootstrap assume o controle</h2>
+<p>O ELFheim altera o ponto de entrada do executável. Quando o sistema operacional inicia o programa, o bootstrap roda antes do entry point original do aplicativo.</p>
+
+<table><tbody><tr><td class="note" style="text-align: center">
+  <strong>Sistema operacional inicia o ELF</strong><br>↓<br>
+  <strong>Bootstrap do ELFheim</strong><br>↓<br>
+  <strong>Autenticação e preparação do runtime</strong><br>↓<br>
+  <strong>Primeira verificação completa</strong><br>↓<br>
+  <strong>Monitor é iniciado</strong><br>↓<br>
+  <strong>Aplicativo original recebe controle</strong>
+</td></tr></tbody></table>
+
+<h3>4.1 Endurecimento inicial</h3>
+<p>O bootstrap desabilita core dumps e marca o processo como não dumpable. Isso reduz formas triviais de obter uma cópia da memória do processo.</p>
+
+<h3>4.2 Validação estrutural</h3>
+<p>Antes de confiar nos offsets internos, ele verifica tamanhos, alinhamentos e relações entre os campos da imagem. Valores inconsistentes, excessivos ou fora dos limites encerram a execução.</p>
+
+<h3>4.3 Leitura do próprio arquivo</h3>
+<p>O bootstrap abre <code>/proc/self/exe</code>, confirma o tamanho final e mapeia o próprio arquivo como somente leitura. Essa representação será usada na verificação do conteúdo em disco.</p>
+
+<h3>4.4 Cópia RW, depois RX</h3>
+<p>O runtime cifrado é copiado para uma área anônima gravável, decifrado e autenticado. Depois, essa área muda para somente leitura e execução.</p>
+<p>Ela nunca precisa permanecer simultaneamente gravável e executável. Isso reduz a superfície para alterações triviais depois da preparação.</p>
+
+<h2>5. Raiz de integridade</h2>
+<p>Antes de verificar as assinaturas, o ELFheim reconstrói a chave pública de integridade a partir dos fragmentos embutidos.</p>
+<p>A reconstrução exige cobertura completa, sem lacunas, duplicações ou posições fora da imagem. Depois, o resumo da chave reconstruída é comparado com uma referência mantida no bootstrap.</p>
+
+<table><tbody><tr><td class="note"><strong>Objetivo:</strong> impedir que alguém troque somente a chave pública de integridade por outra chave própria e passe a aceitar novas assinaturas produzidas pelo atacante.</td></tr></tbody></table>
+
+<p>Se a chave reconstruída, sua tabela ou os fragmentos forem alterados isoladamente, a comparação falha.</p>
+
+<h2>6. Verificação de integridade em disco</h2>
+<p>O runtime recalcula a fotografia criptográfica do arquivo protegido e verifica sua assinatura RSA.</p>
+<p>A cobertura inclui o arquivo completo, com os espaços das assinaturas normalizados, e inclui o runtime em sua forma cifrada. Assim, mudanças na licença, nas chaves, no código injetado, nos parâmetros ou no aplicativo alteram o resultado.</p>
+
+<h3>Comparação adicional</h3>
+<p>Depois de validar a assinatura do arquivo, o sistema compara a imagem injetada carregada originalmente pelo sistema operacional com os bytes correspondentes do arquivo mapeado.</p>
+<p>Isso detecta uma divergência entre “o que está no arquivo” e “o que o processo recebeu no segmento original”.</p>
+
+<h2>7. Verificação de integridade em memória</h2>
+<p>A segunda assinatura cobre o código que deveria estar presente durante a execução:</p>
+<ul>
+  <li>todos os segmentos executáveis originais do aplicativo;</li>
+  <li>a imagem ELFheim completa em sua forma decifrada;</li>
+  <li>preenchimento de memória esperado para as áreas sem bytes no arquivo.</li>
+</ul>
+
+<p>Essa verificação detecta modificações como:</p>
+<ul>
+  <li>alterar uma instrução do aplicativo;</li>
+  <li>inserir um breakpoint de software no código protegido;</li>
+  <li>modificar o runtime decifrado;</li>
+  <li>trocar a licença ou uma chave na cópia em memória.</li>
+</ul>
+
+<h3>O que não entra nessa fotografia?</h3>
+<p>Dados mutáveis do aplicativo não são cobertos, pois mudam legitimamente durante o uso. Também ficam fora:</p>
+<ul>
+  <li>bibliotecas compartilhadas externas;</li>
+  <li>código criado dinamicamente por JIT;</li>
+  <li>memória de dados da aplicação;</li>
+  <li>processos filhos não monitorados separadamente.</li>
+</ul>
+
+<h2>8. Anti-debug</h2>
+<p>O ELFheim usa sinais complementares para detectar inspeção dinâmica.</p>
+
+<h3>8.1 Política dumpable</h3>
+<p>Cada ciclo confirma que o processo continua não dumpable. Se outro componente reativar essa permissão depois da inicialização, o monitor considera a política violada.</p>
+
+<h3>8.2 Inspeção de todas as tarefas</h3>
+<p>O runtime percorre as threads do processo em <code>/proc/self/task</code>, lê o status de cada uma e exige que <code>TracerPid</code> seja zero.</p>
+<p>Isso é mais amplo do que consultar somente a thread principal. Threads que aparecem ou desaparecem durante a enumeração são tratadas com tolerância específica, mas erros inesperados levam à rejeição.</p>
+
+<h3>8.3 Sondagem temporal</h3>
+<p>O runtime mede oito vezes uma pequena rotina e usa a amostra mais rápida. Uma demora muito acima do limiar é tratada como possível instrumentação.</p>
+<p>Essa técnica pode perceber execução passo a passo ou instrumentação pesada, mas não identifica um depurador com certeza absoluta.</p>
+
+<table><tbody><tr><td class="warning"><strong>Risco de falso positivo:</strong> ambientes virtuais ou extremamente instrumentados podem apresentar tempos incomuns. O limiar é fixo e não é calibrado para cada hardware ou cliente.</td></tr></tbody></table>
+
+<h2>9. Ordem de uma verificação completa</h2>
+<p>Em cada passagem de <code>verify_all</code>, a ordem lógica é:</p>
+<table><tbody><tr><td class="note" style="text-align: center">
+  <strong>Política dumpable e anti-debug</strong><br>↓<br>
+  <strong>Reconstrução da chave de integridade</strong><br>↓<br>
+  <strong>Assinatura do arquivo e comparação da imagem</strong><br>↓<br>
+  <strong>Assinatura da memória</strong><br>↓<br>
+  <strong>Assinatura e validade da licença</strong>
+</td></tr></tbody></table>
+<p>A licença é validada depois da integridade porque o sistema tenta primeiro confirmar que o código responsável pela decisão continua confiável.</p>
+
+<h2>10. Monitoramento contínuo</h2>
+<p>O anti-tamper não é executado apenas uma vez.</p>
+<ol>
+  <li>A thread inicial executa uma verificação completa.</li>
+  <li>O ELFheim cria uma thread de monitoramento com pilha própria.</li>
+  <li>O monitor executa outra verificação completa.</li>
+  <li>Somente depois sinaliza que o aplicativo pode começar.</li>
+  <li>Em seguida, repete as verificações em ciclos.</li>
+</ol>
+
+<h3>Intervalo dos ciclos</h3>
+<p>Cada pausa é sorteada entre aproximadamente 1 e 3 segundos, acrescida do tempo gasto nas próprias verificações e no escalonamento do sistema.</p>
+<p>A aleatoriedade evita uma sequência perfeitamente previsível, mas não representa detecção instantânea. Uma alteração pode permanecer até o próximo ciclo.</p>
+
+<h3>Isolamento da aplicação</h3>
+<p>O monitor usa uma thread de baixo nível, não depende da biblioteca padrão do aplicativo e possui pilha própria com página de guarda. Os sinais ordinários são bloqueados somente na thread de monitoramento.</p>
+
+<h2>11. Resposta a uma violação</h2>
+<p>Qualquer falha converge para uma única resposta:</p>
+<pre>encerrar todo o grupo de threads com código de saída 0</pre>
+<p>Não existe tentativa de reparar o arquivo, pedir uma nova licença, enviar telemetria, atrasar propositalmente a falha ou destruir o executável.</p>
+
+<table><tbody><tr><td class="warning"><strong>Implicação para suporte:</strong> licença expirada, debugger detectado, incompatibilidade com <code>/proc</code>, arquivo adulterado e falha de syscall podem aparecer para o usuário da mesma forma: o programa simplesmente encerra, sem mensagem e com status de sucesso.</td></tr></tbody></table>
+
+<h2>12. Exemplos de cenários</h2>
+<table class="small">
+  <thead><tr><th>Cenário</th><th>Camada que reage</th><th>Resultado esperado</th></tr></thead>
+  <tbody>
+    <tr><td>Licença alterada no arquivo</td><td>Integridade de disco e assinatura da licença</td><td>Encerramento.</td></tr>
+    <tr><td>Instrução original modificada no arquivo</td><td>Integridade de disco</td><td>Encerramento antes do aplicativo.</td></tr>
+    <tr><td>Instrução modificada em memória</td><td>Integridade de memória</td><td>Encerramento no próximo ciclo.</td></tr>
+    <tr><td>Breakpoint de software inserido</td><td>Integridade de memória</td><td>Encerramento no próximo ciclo.</td></tr>
+    <tr><td>Chave pública substituída isoladamente</td><td>Raiz da chave e integridade</td><td>Encerramento.</td></tr>
+    <tr><td>Processo executado sob tracer visível</td><td>Inspeção de <code>TracerPid</code></td><td>Encerramento.</td></tr>
+    <tr><td>Instrumentação muito lenta</td><td>Sondagem temporal</td><td>Possível encerramento.</td></tr>
+    <tr><td>Dumpable reativado</td><td>Política de processo</td><td>Encerramento no próximo ciclo.</td></tr>
+    <tr><td>Biblioteca compartilhada externa alterada</td><td>Fora da integridade de memória</td><td>Não há cobertura direta.</td></tr>
+    <tr><td>Dado comum da aplicação alterado</td><td>Fora da cobertura</td><td>Não há cobertura direta.</td></tr>
+  </tbody>
+</table>
+
+<h2>13. Limites técnicos e de produto</h2>
+<h3>13.1 Desvio completo do ponto de entrada</h3>
+<p>O código original permanece no executável. Um atacante que restaure o entry point original e ajuste o necessário pode tentar iniciar o aplicativo sem passar pelo ELFheim.</p>
+
+<h3>13.2 Raiz de confiança local</h3>
+<p>A referência da chave, o bootstrap e o verificador estão no mesmo arquivo controlado pelo usuário. Reescrever toda essa cadeia é uma ameaça mais ampla do que alterar somente a licença ou o payload e não é resolvida por uma assinatura interna.</p>
+
+<h3>13.3 Janela de confiança no início</h3>
+<p>O bootstrap autentica o arquivo antes de entrar no segundo estágio. A autenticação completa da cópia decifrada em memória ocorre dentro desse estágio. Um adversário sofisticado capaz de alterar privadamente a cópia durante a inicialização pode explorar essa diferença de ordem.</p>
+
+<h3>13.4 Código anterior ao entry point</h3>
+<p>Em executáveis dinâmicos, o carregador e alguns inicializadores podem executar antes de o bootstrap receber controle.</p>
+
+<h3>13.5 Processos filhos</h3>
+<p><code>fork</code> e <code>vfork</code> não recriam automaticamente o monitor no filho. Um <code>execve</code> para outro executável substitui o processo e não transfere a proteção.</p>
+
+<h3>13.6 Dependências do ambiente</h3>
+<p>A execução depende de Linux x86-64, <code>/proc</code> e das syscalls usadas para memória, threads, tempo, aleatoriedade e inspeção. Contêineres ou sandboxes que bloqueiem essas interfaces podem causar encerramento.</p>
+
+<h2>14. Matriz de capacidades</h2>
+<table class="small">
+  <thead><tr><th>Capacidade</th><th>Situação</th></tr></thead>
+  <tbody>
+    <tr><td>Detectar modificação do arquivo protegido</td><td>Sim</td></tr>
+    <tr><td>Detectar modificação do código original em memória</td><td>Sim</td></tr>
+    <tr><td>Detectar modificação do runtime decifrado</td><td>Sim</td></tr>
+    <tr><td>Detectar breakpoints que alteram bytes protegidos</td><td>Sim</td></tr>
+    <tr><td>Detectar tracer visível nas threads</td><td>Sim</td></tr>
+    <tr><td>Detectar reativação de dumpable</td><td>Sim</td></tr>
+    <tr><td>Repetir verificações durante a execução</td><td>Sim</td></tr>
+    <tr><td>Proteger bibliotecas compartilhadas</td><td>Não</td></tr>
+    <tr><td>Proteger código JIT</td><td>Não</td></tr>
+    <tr><td>Proteger dados mutáveis da aplicação</td><td>Não</td></tr>
+    <tr><td>Reinstalar o monitor após <code>fork</code></td><td>Não</td></tr>
+    <tr><td>Acompanhar outro programa após <code>execve</code></td><td>Não</td></tr>
+    <tr><td>Impedir remoção completa do DRM</td><td>Não há garantia</td></tr>
+    <tr><td>Fornecer diagnóstico amigável ao usuário</td><td>Não</td></tr>
+    <tr><td>Reparar ou autodestruir o arquivo</td><td>Não</td></tr>
+  </tbody>
+</table>
+
+<h2>15. Implicações para roadmap</h2>
+<p>Do ponto de vista de produto, as principais decisões futuras não são apenas criptográficas:</p>
+<ul>
+  <li><strong>Observabilidade:</strong> equilibrar silêncio contra atacantes com diagnóstico para suporte.</li>
+  <li><strong>Compatibilidade:</strong> definir ambientes oficialmente suportados e testar falsos positivos.</li>
+  <li><strong>Cobertura:</strong> decidir se processos filhos, bibliotecas ou JIT fazem parte do escopo.</li>
+  <li><strong>Performance:</strong> medir custo de inicialização e consumo periódico em aplicações reais.</li>
+  <li><strong>Resposta:</strong> decidir se futuras violações apenas encerram ou também geram telemetria controlada.</li>
+  <li><strong>Avaliação:</strong> testar resistência à remoção completa, não apenas adulterações pontuais.</li>
+</ul>
+
+<h2>Conclusão</h2>
+<p>O anti-tamper do ELFheim constrói uma cadeia de confiança local. Durante a proteção, cria referências assinadas do arquivo e da memória esperada. Na inicialização, autentica o arquivo, prepara o runtime cifrado e executa verificações completas. Durante o uso, um monitor repete integridade, anti-debug e licença em intervalos variáveis.</p>
+
+<table>
+  <thead><tr><th>Princípio</th><th>Implementação</th></tr></thead>
+  <tbody>
+    <tr><td>Detectar</td><td>Assinaturas de disco e memória, política dumpable, <code>TracerPid</code> e sondagem temporal.</td></tr>
+    <tr><td>Dificultar</td><td>Segundo estágio cifrado, chaves fragmentadas, strings mascaradas e fluxo ofuscado.</td></tr>
+    <tr><td>Responder</td><td>Encerramento silencioso de todo o processo.</td></tr>
+  </tbody>
+</table>
+
+<p>A promessa adequada não é “o programa não pode ser quebrado”. A promessa tecnicamente fiel é:</p>
+<table><tbody><tr><td class="note" style="text-align: center"><strong>Alterações pontuais no arquivo, no código protegido ou no ambiente de execução são verificadas antes do aplicativo e periodicamente durante seu funcionamento, desde que a cadeia do ELFheim seja alcançada e permaneça operacional.</strong></td></tr></tbody></table>
+</body>
+</html>

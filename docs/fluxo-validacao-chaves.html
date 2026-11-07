@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>ELFheim — Fluxo de Validação de Chaves e Licenças</title>
+<style>
+@page {
+  size: A4;
+  margin: 2cm 1.8cm 2cm 1.8cm;
+}
+body {
+  font-family: "Liberation Sans", Arial, sans-serif;
+  color: #20252b;
+  font-size: 10.5pt;
+  line-height: 1.45;
+  max-width: 18cm;
+  margin: 0 auto;
+}
+h1, h2, h3 {
+  color: #17253a;
+  page-break-after: avoid;
+}
+h1 {
+  font-size: 25pt;
+  line-height: 1.15;
+  margin: 0 0 0.6cm;
+}
+h2 {
+  font-size: 16pt;
+  border-bottom: 1px solid #bdc8d6;
+  padding-bottom: 0.12cm;
+  margin-top: 0.8cm;
+}
+h3 {
+  font-size: 12.5pt;
+  margin-top: 0.55cm;
+}
+p {
+  margin: 0.2cm 0;
+  text-align: justify;
+}
+ul, ol {
+  margin: 0.2cm 0 0.3cm 0.75cm;
+}
+li {
+  margin: 0.08cm 0;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.35cm 0 0.5cm;
+  page-break-inside: avoid;
+}
+th {
+  background: #263c59;
+  color: white;
+  text-align: left;
+  font-weight: bold;
+}
+th, td {
+  border: 1px solid #aeb9c7;
+  padding: 0.16cm 0.2cm;
+  vertical-align: top;
+}
+tr:nth-child(even) td {
+  background: #f2f5f8;
+}
+code, pre {
+  font-family: "Liberation Mono", "DejaVu Sans Mono", monospace;
+}
+code {
+  color: #173f65;
+}
+pre {
+  background: #eef2f6;
+  border-left: 4px solid #315b80;
+  padding: 0.25cm 0.35cm;
+  white-space: pre-wrap;
+  page-break-inside: avoid;
+  font-size: 9.5pt;
+}
+a {
+  color: #1e5d91;
+  text-decoration: none;
+}
+.cover {
+  text-align: center;
+  padding-top: 5.2cm;
+  page-break-after: always;
+}
+.cover p {
+  text-align: center;
+}
+.subtitle {
+  font-size: 15pt;
+  color: #4c5d70;
+  margin-bottom: 2cm;
+}
+.meta {
+  color: #526273;
+  margin-top: 3cm;
+}
+.lead {
+  font-size: 12pt;
+  color: #384a5d;
+}
+.summary {
+  background: #edf5fb;
+  border: 1px solid #a9c6dd;
+  padding: 0.35cm 0.45cm;
+  margin: 0.4cm 0;
+  page-break-inside: avoid;
+}
+.warning {
+  background: #fff6e3;
+  border: 1px solid #d8b66b;
+  padding: 0.3cm 0.4cm;
+  margin: 0.35cm 0;
+  page-break-inside: avoid;
+}
+.flow {
+  text-align: center;
+  margin: 0.45cm auto;
+  page-break-inside: avoid;
+}
+.flow-box {
+  display: inline-block;
+  min-width: 9cm;
+  border: 1.5px solid #315b80;
+  background: #edf5fb;
+  padding: 0.18cm 0.35cm;
+  margin: 0.05cm;
+  font-weight: bold;
+}
+.arrow {
+  color: #315b80;
+  font-size: 16pt;
+  line-height: 1;
+}
+.toc a {
+  color: #20252b;
+}
+.toc li {
+  margin: 0.11cm 0;
+}
+.page-break {
+  page-break-before: always;
+}
+.small {
+  font-size: 9pt;
+}
+.caption {
+  color: #526273;
+  font-size: 9pt;
+  text-align: center;
+  margin-top: -0.2cm;
+}
+</style>
+</head>
+<body>
+<section class="cover">
+  <h1>ELFheim</h1>
+  <p class="subtitle">Fluxo de Validação de Chaves e Licenças</p>
+  <p>Descrição didática da geração, incorporação e validação periódica de licenças no formato de runtime <code>ELFHRUN4</code>.</p>
+  <p class="meta" style="text-align: center">Análise baseada na implementação Rust e assembly x86-64 do projeto<br>21 de setembro de 2026</p>
+</section>
+
+<h2 style="page-break-before: always">Sumário</h2>
+<ol class="toc">
+  <li><a href="#visao">Visão geral</a></li>
+  <li><a href="#elementos">Chaves e valores envolvidos</a></li>
+  <li><a href="#geracao">Geração da licença</a></li>
+  <li><a href="#protecao">Validação durante a proteção</a></li>
+  <li><a href="#incorporacao">Incorporação no ELF</a></li>
+  <li><a href="#fragmentacao">Fragmentação das chaves públicas</a></li>
+  <li><a href="#integridade">Cifra e assinaturas de integridade</a></li>
+  <li><a href="#bootstrap">Inicialização do executável protegido</a></li>
+  <li><a href="#runtime">Validação da licença em runtime</a></li>
+  <li><a href="#monitor">Monitoramento periódico</a></li>
+  <li><a href="#falha">Tratamento de falhas</a></li>
+  <li><a href="#alcance">Garantias e limitações</a></li>
+  <li><a href="#arquivos">Mapa dos arquivos relevantes</a></li>
+</ol>
+
+<h2 id="visao">1. Visão geral</h2>
+<p class="lead">O ELFheim implementa uma validação de licença totalmente offline. A licença é criada antes da proteção, validada durante a produção do executável protegido e revalidada periodicamente durante sua execução.</p>
+
+<table><tbody><tr><td style="background: #edf5fb; text-align: center">
+  <strong>Chave privada do desenvolvedor</strong><br>↓<br>
+  <strong><code>gen-license</code></strong><br>↓<br>
+  <strong>Metadados + assinatura RSA → Base64</strong><br>↓<br>
+  <strong><code>protect</code> + chave pública + ELF original</strong><br>↓<br>
+  <strong>Executável com licença e runtime embutidos</strong><br>↓<br>
+  <strong>Bootstrap → integridade → licença → aplicativo</strong>
+</td></tr></tbody></table>
+<p class="caption">Figura 1 — Caminho completo desde a emissão até a execução.</p>
+
+<p>A validação ocorre em duas oportunidades distintas. Primeiro, o protetor Rust confirma que a licença recebida é estruturalmente válida e foi assinada pela chave privada correspondente à chave pública fornecida. Depois, o runtime assembly embutido repete a validação criptográfica e acrescenta a verificação temporal. Essa segunda validação é realizada antes de liberar o aplicativo e continua sendo repetida por uma thread de monitoramento.</p>
+
+<table><tbody><tr><td style="background: #edf5fb"><strong>Regra efetiva de autorização:</strong> a assinatura precisa ser válida para a chave pública embutida e o horário do sistema precisa estar entre <code>issued_at</code> e <code>expires_at</code>, inclusive.</td></tr></tbody></table>
+
+<h2 id="elementos">2. Chaves e valores envolvidos</h2>
+<p>O projeto utiliza dois pares RSA com finalidades diferentes e um valor aleatório auxiliar. A distinção é essencial para compreender o fluxo.</p>
+
+<table>
+  <thead><tr><th>Elemento</th><th>Função</th><th>Destino</th></tr></thead>
+  <tbody>
+    <tr><td>Chave privada do desenvolvedor</td><td>Assina os 34 bytes de metadados da licença.</td><td>Permanece com o desenvolvedor e não é incorporada ao executável.</td></tr>
+    <tr><td>Chave pública do desenvolvedor</td><td>Verifica a assinatura da licença.</td><td>É fragmentada, mascarada e embutida no executável.</td></tr>
+    <tr><td>Chave privada de integridade</td><td>Assina as representações esperadas do arquivo e da memória.</td><td>É gerada novamente a cada proteção e descartada ao final.</td></tr>
+    <tr><td>Chave pública de integridade</td><td>Verifica as duas assinaturas de integridade.</td><td>É fragmentada, mascarada e embutida no executável.</td></tr>
+    <tr><td><code>x1</code></td><td>Participa da derivação da cifra, dos hashes e da ofuscação de dados.</td><td>É armazenado em 32 bytes no cabeçalho do bootstrap.</td></tr>
+  </tbody>
+</table>
+
+<p>As chaves públicas não são segredos. A fragmentação eleva o custo de localização e reconstrução, mas o próprio runtime contém tudo que é necessário para recuperá-las. A propriedade de segurança relevante vem da ausência das chaves privadas no executável distribuído.</p>
+
+<h2 id="geracao">3. Geração da licença</h2>
+<h3>3.1 Entradas do comando</h3>
+<p>O subcomando <code>gen-license</code> recebe uma chave privada, um identificador de usuário, um identificador de produto, uma duração em dias e, opcionalmente, um arquivo de saída. A duração padrão é de 30 dias.</p>
+
+<pre>elfheim gen-license \
+  --private-key developer-private.pem \
+  --user-id 42 \
+  --product-id 7 \
+  --valid-days 30 \
+  --output license.txt</pre>
+
+<p>A chave privada pode ser lida em PEM PKCS#8 ou PKCS#1. O horário atual é obtido como segundos desde o Unix Epoch:</p>
+
+<pre>issued_at  = TempoUnixAtual()
+expires_at = issued_at + valid_days × 86400</pre>
+
+<h3>3.2 Serialização dos metadados</h3>
+<p>Os campos são concatenados sem separadores. Todos os inteiros são codificados em little-endian.</p>
+
+<table>
+  <thead><tr><th>Offset</th><th>Bytes</th><th>Campo</th><th>Descrição</th></tr></thead>
+  <tbody>
+    <tr><td>0</td><td>4</td><td><code>ELFH</code></td><td>Identificador do formato.</td></tr>
+    <tr><td>4</td><td>2</td><td>Versão 1</td><td>Versão da serialização da licença.</td></tr>
+    <tr><td>6</td><td>8</td><td><code>user_id</code></td><td>Identificador declarado do usuário.</td></tr>
+    <tr><td>14</td><td>4</td><td><code>product_id</code></td><td>Identificador declarado do produto.</td></tr>
+    <tr><td>18</td><td>8</td><td><code>issued_at</code></td><td>Instante inicial em tempo Unix.</td></tr>
+    <tr><td>26</td><td>8</td><td><code>expires_at</code></td><td>Instante final em tempo Unix.</td></tr>
+  </tbody>
+</table>
+
+<p>Os metadados ocupam exatamente 34 bytes. Sobre eles é produzida uma assinatura RSA PKCS#1 v1.5 com SHA-256. Para RSA-2048, a assinatura ocupa 256 bytes:</p>
+
+<pre>M = "ELFH" || versão || user_id || product_id || issued_at || expires_at
+σ = RSA-PKCS1-v1_5-SHA256-Assinar(chave_privada, M)
+licença_binária = M[34 bytes] || σ[256 bytes]</pre>
+
+<p>O resultado binário possui 290 bytes e é codificado em Base64. O Base64 é apenas uma representação textual para armazenamento e transporte; ele não acrescenta autenticidade nem confidencialidade.</p>
+
+<h3>3.3 O significado da assinatura</h3>
+<p>A assinatura comprova que os metadados foram produzidos por alguém que possui a chave privada correspondente. Qualquer alteração em um dos campos faz a verificação falhar. Isso inclui alterações em usuário, produto ou datas.</p>
+
+<table><tbody><tr><td style="background: #fff6e3"><strong>Limite:</strong> assinar <code>user_id</code> e <code>product_id</code> garante que esses valores não foram alterados, mas não faz o runtime aplicar uma política baseada neles. Atualmente eles são autenticados, porém não comparados com valores externos esperados.</td></tr></tbody></table>
+
+<h2 id="protecao" class="page-break">4. Validação durante a proteção</h2>
+<p>O subcomando <code>protect</code> recebe o ELF original, a chave pública do desenvolvedor, o arquivo textual da licença e o caminho do executável de saída.</p>
+
+<pre>elfheim protect \
+  --input programa \
+  --public-key developer-public.pem \
+  --license license.txt \
+  --output programa-protegido</pre>
+
+<p>O protetor lê o token textual, remove espaços e quebras de linha das extremidades e inicia a construção da imagem protegida.</p>
+
+<h3>4.1 Elegibilidade do ELF</h3>
+<p>Antes de incorporar os dados, o ELF é inspecionado. A implementação aceita ELF64 little-endian x86-64 dos tipos <code>ET_EXEC</code> e <code>ET_DYN</code>. Os segmentos executáveis precisam ser legíveis, não graváveis e livres de text relocations detectadas. Também é necessário um cabeçalho <code>PT_NOTE</code> posterior ao último <code>PT_LOAD</code>, pois ele será reaproveitado para o novo segmento.</p>
+
+<h3>4.2 Formato da chave pública</h3>
+<p>A chave pública do desenvolvedor é convertida para uma representação de 264 bytes:</p>
+
+<pre>módulo:   256 bytes, big-endian
+expoente:   8 bytes, little-endian</pre>
+
+<p>O protetor exige RSA-2048, módulo com bit superior definido, módulo ímpar e expoente ímpar entre 3 e <code>u32::MAX</code>. Assim, embora o gerador consiga carregar chaves privadas de outros tamanhos, o formato final do runtime aceita somente RSA-2048.</p>
+
+<h3>4.3 Formato da licença</h3>
+<p>O Base64 é decodificado e o resultado precisa cumprir simultaneamente:</p>
+
+<pre>tamanho = 290 bytes
+licença[0..4] = "ELFH"
+versão = 1</pre>
+
+<p>Depois disso, o protetor calcula <code>SHA256(licença[0..34])</code> e verifica os 256 bytes seguintes com a chave pública fornecida. Uma licença assinada por outra chave privada é rejeitada nessa etapa.</p>
+
+<h3>4.4 Consistência das datas</h3>
+<p>Na proteção, as datas passam somente por uma validação estrutural:</p>
+
+<pre>issued_at ≥ 0
+expires_at ≥ issued_at</pre>
+
+<p>Não há comparação com o horário atual durante <code>protect</code>. Portanto, uma licença futura ou já expirada pode ser incorporada. Ela somente será recusada quando o executável protegido for iniciado.</p>
+
+<h2 id="incorporacao">5. Incorporação no ELF</h2>
+<p>Após a validação, o protetor gera <code>x1</code> com 32 bytes aleatórios e um novo par RSA-2048 destinado exclusivamente à integridade daquela saída.</p>
+
+<p>A imagem injetada contém, em ordem geral:</p>
+
+<ol>
+  <li>bootstrap em claro;</li>
+  <li>segundo estágio do runtime;</li>
+  <li>descritores dos segmentos executáveis originais;</li>
+  <li>licença binária de 290 bytes;</li>
+  <li>chave pública do desenvolvedor fragmentada;</li>
+  <li>chave pública de integridade fragmentada;</li>
+  <li>preenchimento até o limite de uma página.</li>
+</ol>
+
+<p>Os campos mais relevantes do cabeçalho interno são:</p>
+
+<table>
+  <thead><tr><th>Offset</th><th>Conteúdo</th></tr></thead>
+  <tbody>
+    <tr><td>8</td><td>Marcador <code>ELFHRUN4</code>.</td></tr>
+    <tr><td>16</td><td>Tamanho total da imagem injetada.</td></tr>
+    <tr><td>32</td><td>Entry point original do aplicativo.</td></tr>
+    <tr><td>40</td><td>Início do segundo estágio cifrado.</td></tr>
+    <tr><td>88</td><td>Offset da licença binária.</td></tr>
+    <tr><td>96</td><td>Offset da tabela da chave do desenvolvedor.</td></tr>
+    <tr><td>104</td><td>Offset da tabela da chave de integridade.</td></tr>
+    <tr><td>128</td><td>Valor <code>x1</code> de 32 bytes.</td></tr>
+    <tr><td>160</td><td>SHA-256 da chave pública de integridade.</td></tr>
+    <tr><td>192</td><td>Assinatura de integridade do arquivo.</td></tr>
+    <tr><td>448</td><td>Assinatura de integridade da memória.</td></tr>
+  </tbody>
+</table>
+
+<p>O token Base64 não é armazenado. O runtime recebe diretamente os 290 bytes decodificados, de modo que não há parser de Base64 dentro do executável protegido.</p>
+
+<h2 id="fragmentacao">6. Fragmentação das chaves públicas</h2>
+<p>As chaves públicas do desenvolvedor e de integridade passam pelo mesmo procedimento. Cada representação de 264 bytes é dividida em fragmentos, embaralhada e intercalada com preenchimento aleatório.</p>
+
+<p>Para cada fragmento, a tabela descreve seu offset na imagem, tamanho e posição de destino na chave reconstruída. Esses valores são ofuscados usando os primeiros oito bytes de <code>x1</code> como máscara:</p>
+
+<pre>offset_codificado  = ROL64(offset  XOR máscara, 17)
+tamanho_codificado = ROL64(tamanho XOR máscara, 29)
+destino_codificado = ROL64(destino XOR máscara, 41)</pre>
+
+<p>Os próprios bytes do fragmento recebem:</p>
+
+<pre>fragmento[j] = chave[j] XOR x1[j mod 32]</pre>
+
+<p>Em runtime, a rotina <code>reconstruct</code> inverte as operações e valida:</p>
+
+<ul>
+  <li>posição da tabela dentro da imagem;</li>
+  <li>quantidade entre 1 e 32 fragmentos;</li>
+  <li>offsets e comprimentos dentro dos limites;</li>
+  <li>destinos dentro dos 264 bytes;</li>
+  <li>ausência de posições repetidas;</li>
+  <li>cobertura exata das 264 posições.</li>
+</ul>
+
+<p>Uma tabela com lacunas, sobreposição ou fragmentos fora da imagem é rejeitada.</p>
+
+<h2 id="integridade" class="page-break">7. Cifra e assinaturas de integridade</h2>
+<p>A licença não é validada isoladamente. Ela é colocada dentro de uma estrutura que também autentica o arquivo e sua representação esperada em memória.</p>
+
+<h3>7.1 Derivação da cifra</h3>
+<p>O protetor calcula:</p>
+
+<pre>K = SHA256(x1 || SHA256(arquivo[0..offset_injetado]))</pre>
+
+<p>O segundo estágio é cifrado por XOR com blocos derivados de:</p>
+
+<pre>bloco_i = SHA256(K || contador_i_em_little_endian)</pre>
+
+<p>Essa operação é simétrica: aplicar o mesmo fluxo novamente recupera o conteúdo original.</p>
+
+<h3>7.2 Par RSA de integridade</h3>
+<p>O protetor gera um par RSA-2048 exclusivo para a saída atual. A chave privada cria duas assinaturas e é descartada. A chave pública é incorporada de maneira fragmentada.</p>
+
+<table>
+  <thead><tr><th>Assinatura</th><th>Cobertura</th><th>Finalidade</th></tr></thead>
+  <tbody>
+    <tr><td>Disco</td><td><code>x1</code> e todo o arquivo cifrado, tratando os dois slots de assinatura como zeros.</td><td>Detectar alterações no arquivo protegido.</td></tr>
+    <tr><td>Memória</td><td><code>x1</code>, segmentos executáveis originais e imagem injetada decifrada, novamente normalizando os slots.</td><td>Detectar alterações no código carregado ou no runtime decifrado.</td></tr>
+  </tbody>
+</table>
+
+<p>Como a licença e a chave do desenvolvedor estão dentro da região autenticada, substituir apenas uma delas invalida as assinaturas de integridade. Para produzir novas assinaturas seria necessária a chave privada efêmera, que não está no executável.</p>
+
+<h2 id="bootstrap">8. Inicialização do executável protegido</h2>
+<p>O campo <code>e_entry</code> do ELF é redirecionado para o bootstrap. O endereço original é preservado no cabeçalho interno para ser usado somente depois das validações.</p>
+
+<ol>
+  <li>O bootstrap configura limite de core dump igual a zero.</li>
+  <li>Define <code>PR_SET_DUMPABLE=0</code>.</li>
+  <li>Abre e mapeia <code>/proc/self/exe</code>.</li>
+  <li>Confere tamanho e campos estruturais do cabeçalho.</li>
+  <li>Recalcula a chave <code>K</code>.</li>
+  <li>Cria uma cópia anônima RW da imagem injetada.</li>
+  <li>Decifra o segundo estágio nessa cópia.</li>
+  <li>Autentica a assinatura do arquivo.</li>
+  <li>Altera a cópia de RW para RX.</li>
+  <li>Transfere o controle para <code>runtime_entry</code>.</li>
+</ol>
+
+<h3>8.1 Autenticação inicial</h3>
+<p>A rotina <code>authenticate</code> reconstrói a chave pública de integridade e calcula SHA-256 sobre seus 264 bytes. O resultado é comparado com a referência presente no cabeçalho.</p>
+
+<p>Depois, a assinatura de disco é verificada. Essa etapa não examina ainda as datas da licença, mas autentica o arquivo que contém a licença, a chave do desenvolvedor e o código do validador.</p>
+
+<h2 id="runtime">9. Validação da licença em runtime</h2>
+<p>Ao entrar no segundo estágio, <code>runtime_entry</code> chama <code>verify_all</code>. O dispatcher ofuscado percorre a seguinte sequência lógica:</p>
+
+<table><tbody><tr><td style="background: #edf5fb; text-align: center">
+  <strong>Anti-debug e política dumpable</strong><br>↓<br>
+  <strong>Raiz da chave de integridade</strong><br>↓<br>
+  <strong>Integridade de disco</strong><br>↓<br>
+  <strong>Integridade de memória</strong><br>↓<br>
+  <strong>Assinatura e validade da licença</strong>
+</td></tr></tbody></table>
+<p class="caption">Figura 2 — Ordem efetiva de cada passagem de <code>verify_all</code>.</p>
+
+<h3>9.1 Reconstrução da chave do desenvolvedor</h3>
+<p>O runtime lê o offset da tabela no campo 96 do cabeçalho e usa <code>reconstruct</code>. Se não obtiver exatamente os 264 bytes, a execução é encerrada.</p>
+
+<h3>9.2 Localização da licença</h3>
+<p>O campo 88 indica o início da licença. O runtime confere o magic <code>ELFH</code> e a versão 1. O valor hexadecimal <code>0x48464c45</code> visto no assembly representa esses quatro caracteres em little-endian.</p>
+
+<h3>9.3 Verificação criptográfica</h3>
+<p>O runtime calcula:</p>
+
+<pre>digest = SHA256(licença[0..34])
+assinatura = licença[34..290]
+resultado = RSA_Verify(chave_do_desenvolvedor, assinatura, digest)</pre>
+
+<p>A implementação RSA em assembly valida o formato da chave, exige que a assinatura seja menor que o módulo, realiza a exponenciação modular e compara integralmente o bloco PKCS#1 v1.5 esperado:</p>
+
+<pre>00 01 FF FF ... FF 00 DigestInfo-SHA256 digest[32]</pre>
+
+<p>Qualquer divergência produz falha.</p>
+
+<h3>9.4 Validação temporal</h3>
+<p>A syscall Linux <code>time</code> fornece o horário atual em segundos. O runtime rejeita quando:</p>
+
+<pre>agora &lt; 0
+agora &lt; issued_at
+agora &gt; expires_at
+agora &lt; último_horário_aceito</pre>
+
+<p>A janela é inclusiva:</p>
+
+<pre>issued_at ≤ agora ≤ expires_at</pre>
+
+<p>O último horário aceito é mantido em memória compartilhada com o monitor. Isso detecta uma regressão observada durante a mesma execução, mas o valor não sobrevive à reinicialização do processo.</p>
+
+<h2 id="monitor">10. Monitoramento periódico</h2>
+<p>Depois da primeira passagem de <code>verify_all</code>, o runtime cria uma thread de monitoramento usando a syscall <code>clone</code>. A thread realiza imediatamente outra passagem completa e somente então sinaliza que o aplicativo pode iniciar.</p>
+
+<p>Após essa sincronização, o entry point original é calculado considerando o deslocamento de carga para executáveis PIE. A thread inicial restaura a pilha e transfere o controle ao aplicativo.</p>
+
+<p>O monitor continua em paralelo:</p>
+
+<ol>
+  <li>obtém oito bytes aleatórios por <code>getrandom</code>;</li>
+  <li>escolhe uma pausa de aproximadamente 1 a 3 segundos;</li>
+  <li>dorme com <code>nanosleep</code>;</li>
+  <li>executa novamente todas as verificações;</li>
+  <li>repete indefinidamente.</li>
+</ol>
+
+<p>Consequentemente, uma licença que expire enquanto o aplicativo estiver aberto será detectada no próximo ciclo. O mesmo vale para alterações posteriores no arquivo, no código executável ou na política <code>dumpable</code>.</p>
+
+<h2 id="falha">11. Tratamento de falhas</h2>
+<p>Todas as condições de rejeição convergem para a rotina <code>fatal</code>, que chama:</p>
+
+<pre>exit_group(0)</pre>
+
+<p>O grupo inteiro de threads é encerrado sem mensagem de erro e com status zero. Isso inclui:</p>
+
+<ul>
+  <li>assinatura da licença inválida;</li>
+  <li>licença de outra chave;</li>
+  <li>licença expirada ou ainda não válida;</li>
+  <li>recuo do relógio observado na execução atual;</li>
+  <li>chaves fragmentadas inválidas;</li>
+  <li>arquivo ou memória adulterados;</li>
+  <li>depurador detectado;</li>
+  <li>falha nas syscalls necessárias à inspeção.</li>
+</ul>
+
+<h2 id="alcance" class="page-break">12. Garantias e limitações</h2>
+<h3>12.1 O que a licença garante</h3>
+<p>A assinatura garante que os metadados foram assinados pela chave privada correspondente e não foram modificados depois da emissão. As verificações temporais exigem que o relógio esteja dentro da janela declarada.</p>
+
+<h3>12.2 O que não é aplicado</h3>
+<p>Os campos <code>user_id</code> e <code>product_id</code> são protegidos pela assinatura, mas não são comparados com identidades ou produtos esperados. Não existem:</p>
+
+<ul>
+  <li>vínculo com hardware ou machine ID;</li>
+  <li>ativação online;</li>
+  <li>revogação remota;</li>
+  <li>limite de instalações;</li>
+  <li>permissões por versão;</li>
+  <li>comprovação da identidade de quem executa.</li>
+</ul>
+
+<p>Uma licença válida para uma chave do desenvolvedor pode ser usada para proteger outro ELF com a mesma chave pública. O <code>product_id</code> declarado não impede isso.</p>
+
+<h3>12.3 Limites da proteção local</h3>
+<p>A integridade dificulta trocar somente a licença ou a chave pública dentro de um executável já protegido, pois isso também exige refazer assinaturas cuja chave privada foi descartada. Entretanto, a raiz de confiança e o verificador continuam presentes no computador do usuário.</p>
+
+<p>Um adversário capaz de reescrever o bootstrap, restaurar o entry point original ou remover integralmente as verificações pode contornar o mecanismo. O aplicativo original permanece no arquivo e a implementação não possui uma raiz externa de confiança.</p>
+
+<h3>12.4 Limitações do relógio</h3>
+<p>A detecção de regressão funciona somente dentro do mesmo processo. Reiniciar o executável elimina o último horário observado. Também não existe fonte externa de tempo, estado persistente seguro ou defesa contra um relógio mantido artificialmente dentro da janela válida.</p>
+
+<table><tbody><tr><td style="background: #edf5fb"><strong>Síntese:</strong> a política atual é “assinatura válida para a chave embutida e data válida segundo o relógio local”. Usuário e produto são metadados autenticados, mas ainda não são regras de autorização.</td></tr></tbody></table>
+
+<h2 id="arquivos">13. Mapa dos arquivos relevantes</h2>
+<table class="small">
+  <thead><tr><th>Arquivo</th><th>Responsabilidade</th></tr></thead>
+  <tbody>
+    <tr><td><code>src/main.rs</code></td><td>CLI, leitura das chaves, geração da licença e entrada do comando de proteção.</td></tr>
+    <tr><td><code>src/license.rs</code></td><td>Serialização dos 34 bytes, assinatura RSA e codificação Base64.</td></tr>
+    <tr><td><code>src/loader.rs</code></td><td>Validação prévia, montagem da imagem, cifra e assinaturas de integridade.</td></tr>
+    <tr><td><code>src/payload.rs</code></td><td>Formato das chaves públicas, fragmentação, máscaras e strings.</td></tr>
+    <tr><td><code>src/elf.rs</code></td><td>Inspeção do ELF, posicionamento do segmento e redirecionamento do entry point.</td></tr>
+    <tr><td><code>build.rs</code></td><td>Montagem e ligação da imagem assembly incorporada ao CLI.</td></tr>
+    <tr><td><code>stub/asm/entry.S</code></td><td>Bootstrap, hardening, mapeamento do arquivo e decifração.</td></tr>
+    <tr><td><code>stub/asm/authenticate.S</code></td><td>Autenticação inicial da chave de integridade e do arquivo.</td></tr>
+    <tr><td><code>stub/asm/runtime.S</code></td><td>Dispatcher, integridade, validação temporal da licença e monitor.</td></tr>
+    <tr><td><code>stub/asm/rsa.S</code></td><td>Verificação RSA-2048 PKCS#1 v1.5.</td></tr>
+    <tr><td><code>stub/asm/sha256.S</code></td><td>Implementação SHA-256 usada pelo runtime.</td></tr>
+    <tr><td><code>stub/asm/antidebug.S</code></td><td>Inspeção de <code>TracerPid</code> e sondagem temporal.</td></tr>
+    <tr><td><code>stub/FORMATO.md</code></td><td>Documentação do layout binário do runtime 4.</td></tr>
+    <tr><td><code>artigo-v2.tex</code></td><td>Descrição acadêmica da arquitetura, do modelo de ameaças e das limitações.</td></tr>
+  </tbody>
+</table>
+
+<h2>Conclusão</h2>
+<p>O caminho de validação do ELFheim forma uma cadeia. A chave privada do desenvolvedor cria uma licença que somente a chave pública correspondente pode validar. O protetor verifica essa relação antes de produzir o executável, incorpora a licença e protege seu entorno com um segundo par RSA exclusivo. Na execução, o bootstrap autentica o arquivo antes de entrar no segundo estágio; o runtime verifica integridade, reconstrói a chave do desenvolvedor, valida novamente a assinatura e aplica a janela temporal. Uma thread repete todo o processo enquanto o aplicativo permanecer ativo.</p>
+
+<p>O resultado é um esquema coerente de autenticidade e validade temporal offline. Seu limite central é de política: os identificadores de usuário e produto são assinados, mas não são utilizados para vincular a execução a uma pessoa, produto esperado ou máquina. Seu limite estrutural é o de qualquer proteção puramente local: as verificações aumentam o trabalho necessário para adulteração, porém não constituem uma raiz de confiança externa.</p>
+</body>
+</html>

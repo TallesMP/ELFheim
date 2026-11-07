@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>ELFheim — Validação de Chaves para Product Managers</title>
+<style>
+@page { size: A4; margin: 2cm 1.8cm; }
+body { font-family: "Liberation Sans", Arial, sans-serif; color: #20252b; font-size: 10.5pt; line-height: 1.45; max-width: 18cm; margin: 0 auto; }
+h1, h2, h3 { color: #17253a; page-break-after: avoid; }
+h1 { font-size: 25pt; line-height: 1.15; margin-bottom: 0.6cm; }
+h2 { font-size: 16pt; border-bottom: 1px solid #bdc8d6; padding-bottom: 0.12cm; margin-top: 0.8cm; }
+h3 { font-size: 12.5pt; margin-top: 0.55cm; }
+p { margin: 0.2cm 0; text-align: justify; }
+ul, ol { margin: 0.2cm 0 0.3cm 0.75cm; }
+li { margin: 0.08cm 0; }
+table { width: 100%; border-collapse: collapse; margin: 0.35cm 0 0.5cm; page-break-inside: avoid; }
+th { background: #263c59; color: white; text-align: left; }
+th, td { border: 1px solid #aeb9c7; padding: 0.16cm 0.2cm; vertical-align: top; }
+tr:nth-child(even) td { background: #f2f5f8; }
+code, pre { font-family: "Liberation Mono", "DejaVu Sans Mono", monospace; }
+code { color: #173f65; }
+pre { background: #eef2f6; border-left: 4px solid #315b80; padding: 0.25cm 0.35cm; white-space: pre-wrap; page-break-inside: avoid; font-size: 9.5pt; }
+.cover { text-align: center; padding-top: 5cm; }
+.cover p { text-align: center; }
+.subtitle { font-size: 15pt; color: #4c5d70; margin-bottom: 2cm; }
+.lead { font-size: 12pt; color: #384a5d; }
+.note { background: #edf5fb; }
+.warning { background: #fff6e3; }
+.caption { color: #526273; font-size: 9pt; text-align: center; }
+.small { font-size: 9pt; }
+</style>
+</head>
+<body>
+<section class="cover">
+  <h1>ELFheim</h1>
+  <p class="subtitle">Fluxo de Validação de Chaves e Licenças</p>
+  <p>Uma explicação de produto, sem depender de conhecimentos de criptografia ou implementação de baixo nível.</p>
+  <p style="text-align: center; color: #526273; margin-top: 3cm">Documento para Product Managers<br>21 de setembro de 2026</p>
+</section>
+
+<h2 style="page-break-before: always">Visão executiva</h2>
+<p class="lead">A forma mais útil de entender o ELFheim é separar três perguntas:</p>
+<ol>
+  <li>A licença foi realmente emitida por nós?</li>
+  <li>A licença está dentro do período permitido?</li>
+  <li>Alguém alterou o executável ou o mecanismo de validação?</li>
+</ol>
+<p>O ELFheim utiliza mecanismos diferentes para responder a cada pergunta.</p>
+
+<h3>Modelo mental</h3>
+<p>Pense na licença como um certificado assinado:</p>
+<ul>
+  <li>a chave privada do desenvolvedor é o carimbo oficial da empresa;</li>
+  <li>a chave pública é o instrumento usado para confirmar esse carimbo;</li>
+  <li>a licença contém usuário, produto e período de validade;</li>
+  <li>uma segunda chave funciona como um lacre individual aplicado ao executável.</li>
+</ul>
+
+<table><tbody><tr><td class="note" style="text-align: center">
+  <strong>Empresa gera uma licença</strong><br>↓<br>
+  <strong>Licença é assinada com a chave privada</strong><br>↓<br>
+  <strong>ELFheim verifica e incorpora a licença</strong><br>↓<br>
+  <strong>Executável recebe um lacre de integridade próprio</strong><br>↓<br>
+  <strong>Na execução: integridade → licença → validade → aplicativo</strong><br>↓<br>
+  <strong>As verificações continuam periodicamente</strong>
+</td></tr></tbody></table>
+
+<h2>1. Os quatro elementos envolvidos</h2>
+<h3>1.1 Chave privada do desenvolvedor</h3>
+<p>É o ativo mais sensível do sistema. Ela serve para emitir novas licenças. Quem possui essa chave consegue criar licenças reconhecidas como legítimas.</p>
+<p>Ela deve permanecer fora dos executáveis, da máquina do cliente e do repositório, preferencialmente em um ambiente controlado de emissão. O ELFheim nunca incorpora essa chave no programa protegido.</p>
+
+<h3>1.2 Chave pública do desenvolvedor</h3>
+<p>É a contraparte da chave privada. Ela não consegue criar licenças; serve somente para verificar se uma licença foi assinada pela chave privada correspondente.</p>
+<pre>Chave privada → cria a assinatura
+Chave pública → verifica a assinatura</pre>
+<p>Mesmo que alguém extraia a chave pública do executável, essa pessoa não consegue gerar uma nova licença válida.</p>
+
+<h3>1.3 Licença</h3>
+<p>A licença não é propriamente uma chave. Ela é um pequeno documento digital assinado, contendo:</p>
+<ul>
+  <li>identificador do usuário;</li>
+  <li>identificador do produto;</li>
+  <li>data de emissão;</li>
+  <li>data de expiração;</li>
+  <li>assinatura criptográfica.</li>
+</ul>
+<pre>Licença = dados comerciais + assinatura da empresa</pre>
+
+<h3>1.4 Chave de integridade</h3>
+<p>O ELFheim gera um segundo par de chaves durante a proteção. Ele não emite licenças: protege o pacote final contra alterações no código original, no loader, na licença, na chave pública do desenvolvedor e nos dados da proteção.</p>
+<p>A chave privada de integridade é usada durante a construção e descartada. Somente a chave pública permanece no executável.</p>
+
+<h3>Por que dois pares de chaves?</h3>
+<table>
+  <thead><tr><th>Par de chaves</th><th>Pergunta respondida</th></tr></thead>
+  <tbody>
+    <tr><td>Chave do desenvolvedor</td><td>“Esta licença foi emitida oficialmente?”</td></tr>
+    <tr><td>Chave de integridade</td><td>“Este executável continua igual ao que foi produzido?”</td></tr>
+  </tbody>
+</table>
+<p>Uma licença pode ser autêntica e estar dentro de um executável adulterado. Da mesma forma, um executável pode estar intacto e conter uma licença emitida por outra chave ou já expirada. Por isso as duas verificações são necessárias.</p>
+
+<h2>2. Emissão da licença</h2>
+<p>O desenvolvedor executa <code>gen-license</code> informando a chave privada, o usuário, o produto e a duração:</p>
+<pre>elfheim gen-license \
+  --private-key chave-privada.pem \
+  --user-id 123 \
+  --product-id 7 \
+  --valid-days 30 \
+  --output licenca.txt</pre>
+<p>O sistema registra os dados e os assina com a chave privada. O resultado é convertido para Base64 e salvo como texto.</p>
+
+<table>
+  <thead><tr><th>A assinatura garante</th><th>A assinatura não garante</th></tr></thead>
+  <tbody>
+    <tr><td>Os dados foram emitidos por quem controla a chave privada.</td><td>A pessoa executando é realmente o usuário indicado.</td></tr>
+    <tr><td>Usuário, produto e datas não foram alterados.</td><td>A máquina pertence ao usuário.</td></tr>
+    <tr><td>A licença corresponde à chave pública esperada.</td><td>O produto declarado é o produto exigido pelo executável.</td></tr>
+  </tbody>
+</table>
+
+<p>Base64 não é criptografia. É apenas uma representação textual conveniente. A segurança vem da assinatura.</p>
+
+<h2>3. Proteção do executável</h2>
+<p>O desenvolvedor fornece ao comando <code>protect</code> o aplicativo original, a chave pública e a licença:</p>
+<pre>elfheim protect \
+  --input aplicativo \
+  --public-key chave-publica.pem \
+  --license licenca.txt \
+  --output aplicativo-protegido</pre>
+
+<h3>3.1 Primeira validação</h3>
+<p>Antes de incorporar a licença, o ELFheim verifica:</p>
+<ul>
+  <li>se o formato e o tamanho são os esperados;</li>
+  <li>se a versão da licença é suportada;</li>
+  <li>se a assinatura corresponde à chave pública fornecida;</li>
+  <li>se a data de emissão não é negativa;</li>
+  <li>se a expiração não ocorre antes da emissão.</li>
+</ul>
+<p>Essa etapa responde: “Esta licença é estruturalmente válida e foi assinada pela chave privada correspondente?”</p>
+
+<table><tbody><tr><td class="warning"><strong>Importante:</strong> o protetor não verifica se a licença está válida hoje. Ele pode produzir um executável com uma licença futura ou já expirada. A comparação com o horário atual acontece quando o programa é executado.</td></tr></tbody></table>
+
+<h3>3.2 Licença de outra chave</h3>
+<p>Se uma licença foi assinada pela chave privada B, mas <code>protect</code> recebeu a chave pública A, a validação falha. A chave privada usada na emissão precisa corresponder à chave pública usada na proteção.</p>
+
+<h2>4. Incorporação ao produto</h2>
+<p>Depois da validação, a licença deixa de ser um arquivo externo para aquela cópia. O ELFheim decodifica o Base64 e incorpora a licença diretamente no executável protegido.</p>
+<table><tbody><tr><td class="note"><strong>Implicação de produto:</strong> cada executável protegido fica associado à licença usada em sua construção. Não há uma tela solicitando uma chave na inicialização. O modelo atual é “um executável já construído com uma licença específica”.</td></tr></tbody></table>
+<p>Se houver dez clientes com licenças diferentes, normalmente serão produzidas dez saídas protegidas. Trocar a licença exige proteger novamente o executável original; substituir um arquivo <code>license.txt</code> ao lado do programa não é suficiente.</p>
+
+<h2>5. Proteção das chaves públicas</h2>
+<p>O executável precisa carregar a chave pública do desenvolvedor para validar a licença. O ELFheim não a armazena como um bloco evidente: divide, embaralha e mascara seus fragmentos, inserindo dados aleatórios entre eles.</p>
+<p>Isso aumenta o esforço de análise, mas não transforma a chave pública em segredo. O próprio runtime precisa possuir tudo que é necessário para reconstruí-la. O mesmo processo é aplicado à chave pública de integridade.</p>
+
+<h2>6. Lacres de integridade</h2>
+<p>Para cada saída, o ELFheim gera um novo par de chaves de integridade. A chave privada produz dois lacres e depois é descartada.</p>
+
+<h3>6.1 Lacre de disco</h3>
+<p>Protege a representação do arquivo armazenado. Detecta alterações na licença, nas chaves públicas, no código, nos dados do runtime e em outras partes protegidas.</p>
+
+<h3>6.2 Lacre de memória</h3>
+<p>Protege a representação esperada depois que o programa foi carregado e o runtime foi preparado. Detecta alterações no código carregado, inclusive depois da inicialização.</p>
+
+<table>
+  <thead><tr><th>Lacre</th><th>Pergunta</th></tr></thead>
+  <tbody>
+    <tr><td>Disco</td><td>“O arquivo armazenado continua íntegro?”</td></tr>
+    <tr><td>Memória</td><td>“O código carregado continua íntegro?”</td></tr>
+  </tbody>
+</table>
+<p>Como a chave privada é descartada, alguém que obtenha o executável não possui a chave necessária para produzir novos lacres válidos após uma modificação.</p>
+
+<h2>7. Inicialização do programa protegido</h2>
+<p>Quando o cliente inicia o programa, o aplicativo original não começa imediatamente. O bootstrap do ELFheim recebe o controle primeiro.</p>
+<table><tbody><tr><td class="note" style="text-align: center"><strong>Sistema operacional</strong><br>↓<br><strong>Bootstrap do ELFheim</strong><br>↓<br><strong>Validações</strong><br>↓<br><strong>Aplicativo original</strong></td></tr></tbody></table>
+<p>O bootstrap prepara um ambiente mais restritivo, abre o próprio executável e recupera o runtime protegido. Antes de entregar o controle ao aplicativo, verifica o lacre do arquivo.</p>
+<p>O objetivo é evitar que alguém modifique apenas o validador para fazê-lo aceitar qualquer licença.</p>
+
+<h2>8. Cadeia completa de validação</h2>
+<p>Depois da preparação inicial, o ELFheim executa:</p>
+<table><tbody><tr><td class="note" style="text-align: center"><strong>Ambiente e depuração</strong><br>↓<br><strong>Chave de integridade</strong><br>↓<br><strong>Integridade do arquivo</strong><br>↓<br><strong>Integridade da memória</strong><br>↓<br><strong>Licença</strong></td></tr></tbody></table>
+<p>A licença aparece por último porque o sistema tenta confirmar primeiro que o validador, sua chave, o arquivo e o código em memória não foram alterados.</p>
+
+<h2>9. Validação da licença em execução</h2>
+<h3>9.1 Reconstrução da chave pública</h3>
+<p>O runtime localiza os fragmentos da chave pública do desenvolvedor e tenta reconstruí-la. Fragmentos ausentes, repetidos, sobrepostos, incompletos ou fora dos limites fazem a execução ser rejeitada.</p>
+
+<h3>9.2 Verificação da assinatura</h3>
+<p>O runtime separa os dados comerciais da assinatura e usa a chave pública reconstruída para perguntar: “Esta assinatura foi produzida pela chave privada correspondente?”</p>
+<p>São detectadas modificações no usuário, produto, emissão, expiração ou assinatura, assim como licenças emitidas por outra chave.</p>
+
+<h3>9.3 Validação temporal</h3>
+<p>Depois da assinatura, o runtime consulta o relógio do sistema. A licença é aceita quando:</p>
+<pre>emissão ≤ horário atual ≤ expiração</pre>
+<p>Os limites são inclusivos. A licença ainda é aceita no instante exato da expiração e passa a ser recusada quando o horário fica maior.</p>
+
+<h3>9.4 Regressão do relógio</h3>
+<p>Durante a execução, o ELFheim guarda o último horário aceito:</p>
+<pre>10:00 → aceito
+10:05 → aceito
+09:50 → rejeitado</pre>
+<p>Esse histórico não é persistente. Se o programa for encerrado, o relógio for atrasado e o programa for iniciado novamente, o novo processo não conhece o horário anterior. Também não existe uma fonte externa de tempo confiável.</p>
+
+<h2>10. Liberação e monitoramento do aplicativo</h2>
+<p>Depois da primeira validação, o ELFheim cria uma thread de monitoramento. Essa thread realiza imediatamente outra rodada completa e somente então o aplicativo original recebe controle.</p>
+<table><tbody><tr><td class="note" style="text-align: center"><strong>Primeira validação</strong><br>↓<br><strong>Criação do monitor</strong><br>↓<br><strong>Segunda validação</strong><br>↓<br><strong>Aplicativo inicia</strong></td></tr></tbody></table>
+<p>O monitor continua em paralelo. Em intervalos aleatórios de aproximadamente 1 a 3 segundos, repete:</p>
+<ul>
+  <li>detecção de depuração;</li>
+  <li>validação da chave de integridade;</li>
+  <li>integridade do arquivo e da memória;</li>
+  <li>assinatura da licença;</li>
+  <li>validade temporal;</li>
+  <li>regressão do relógio.</li>
+</ul>
+<p>Uma licença que expire com o aplicativo aberto será detectada no próximo ciclo. O encerramento não é necessariamente instantâneo.</p>
+
+<h2>11. Comportamento em caso de falha</h2>
+<p>Qualquer falha encerra silenciosamente todo o processo. Isso inclui licença inválida, expirada ou futura, relógio regredindo, arquivo ou memória modificados, chave pública alterada, depurador detectado ou falha de inspeção.</p>
+<p>O processo termina sem mensagem e com código de saída zero.</p>
+<table><tbody><tr><td class="warning"><strong>Implicação para produto e suporte:</strong> cenários muito diferentes aparecem para o cliente apenas como “o programa abriu e fechou”. Isso reduz informação para um atacante, mas também reduz observabilidade, diagnóstico e qualidade do suporte.</td></tr></tbody></table>
+
+<h2>12. Papel real de usuário e produto</h2>
+<p>Existe uma diferença entre autenticar um dado e usá-lo para autorizar algo.</p>
+<table>
+  <thead><tr><th>Conceito</th><th>Exemplo</th></tr></thead>
+  <tbody>
+    <tr><td>Autenticar</td><td>“A empresa assinou uma licença cujo <code>product_id</code> é 7.”</td></tr>
+    <tr><td>Autorizar</td><td>“Este executável exige <code>product_id</code> 7; qualquer outro será rejeitado.”</td></tr>
+  </tbody>
+</table>
+<p>A primeira regra existe. A segunda não. O mesmo vale para <code>user_id</code>.</p>
+<p>O sistema sabe que o identificador foi assinado, mas não confirma quem está executando, se a conta corresponde ao identificador, se a máquina pertence ao usuário ou se o executável chegou ao cliente correto.</p>
+<p>Se a mesma chave do desenvolvedor for usada em vários produtos, uma licença válida pode ser usada para proteger outro executável, mesmo que o <code>product_id</code> não corresponda.</p>
+
+<h2>13. Matriz de capacidades</h2>
+<table class="small">
+  <thead><tr><th>Propriedade</th><th>Situação</th></tr></thead>
+  <tbody>
+    <tr><td>Licença emitida pela chave correta</td><td>Sim</td></tr>
+    <tr><td>Campos da licença não foram modificados</td><td>Sim</td></tr>
+    <tr><td>Data atual dentro da validade</td><td>Sim</td></tr>
+    <tr><td>Detecção de expiração durante a execução</td><td>Sim</td></tr>
+    <tr><td>Detecção de regressão do relógio na mesma execução</td><td>Sim</td></tr>
+    <tr><td>Integridade do arquivo</td><td>Sim</td></tr>
+    <tr><td>Integridade do código em memória</td><td>Sim</td></tr>
+    <tr><td>Licença incorporada ao executável</td><td>Sim</td></tr>
+    <tr><td>Associação efetiva ao <code>product_id</code></td><td>Não</td></tr>
+    <tr><td>Associação efetiva ao <code>user_id</code></td><td>Não</td></tr>
+    <tr><td>Hardware binding</td><td>Não</td></tr>
+    <tr><td>Ativação online</td><td>Não</td></tr>
+    <tr><td>Revogação remota</td><td>Não</td></tr>
+    <tr><td>Limite de instalações</td><td>Não</td></tr>
+    <tr><td>Estado persistente contra regressão do relógio</td><td>Não</td></tr>
+    <tr><td>Mensagem amigável em caso de erro</td><td>Não</td></tr>
+  </tbody>
+</table>
+
+<h2>14. Exemplo completo de negócio</h2>
+<p>Imagine o produto “Editor Pro”, comprado por Maria. A empresa emite uma licença com:</p>
+<pre>user_id = 150
+product_id = 20
+validade = 30 dias</pre>
+<p>A licença é assinada com a chave privada da empresa. Em seguida, o ELFheim:</p>
+<ol>
+  <li>confirma que a licença foi assinada pela empresa;</li>
+  <li>incorpora a licença ao Editor Pro;</li>
+  <li>incorpora a chave pública que valida a assinatura;</li>
+  <li>cria um lacre exclusivo para aquela cópia;</li>
+  <li>entrega o executável protegido.</li>
+</ol>
+<p>Quando Maria executa, o ELFheim verifica arquivo, memória, assinatura e data, inicia o Editor Pro e continua repetindo as verificações.</p>
+<p>Entretanto, o sistema atual não confirma que Maria está executando, que a máquina pertence a ela, que o produto 20 é o produto exigido ou que a licença não foi revogada.</p>
+
+<h2>Conclusão</h2>
+<p>O ELFheim possui duas camadas complementares:</p>
+<table>
+  <thead><tr><th>Camada</th><th>Pergunta</th></tr></thead>
+  <tbody>
+    <tr><td>Licenciamento</td><td>“Esta licença foi emitida por quem controla a chave privada e ainda está dentro da validade?”</td></tr>
+    <tr><td>Integridade</td><td>“O executável e o código responsável por fazer essa pergunta continuam iguais ao que foi produzido?”</td></tr>
+  </tbody>
+</table>
+<p>A implementação atual é forte na autenticação do conteúdo e na detecção periódica de alterações. Sua política comercial, porém, ainda é simples:</p>
+<table><tbody><tr><td class="note" style="text-align: center"><strong>Aceitar se a assinatura for válida e o horário estiver dentro da janela da licença.</strong></td></tr></tbody></table>
+<p>Os campos de usuário e produto já estão protegidos contra alteração, mas ainda precisam ser ligados a regras concretas para representar identidade, entitlement ou segmentação real de produtos.</p>
+</body>
+</html>
