@@ -1,0 +1,75 @@
+1
+00:00:00,000 --> 00:00:12,000
+Vamos acompanhar a construção do arquivo protegido, desde as chaves até a injeção das rotinas assembly.
+
+2
+00:00:12,000 --> 00:00:24,000
+O ELFheim não possui um comando gen-key. O par é gerado externamente; a chave privada permanece com o emissor.
+
+3
+00:00:24,000 --> 00:00:36,000
+gen-license reúne usuário, produto e datas. O formato começa com ELFH e versão 1. A validade padrão é de 30 dias.
+
+4
+00:00:36,000 --> 00:00:48,000
+A chave privada assina os metadados com RSA PKCS#1 v1.5 e SHA-256. Base64 apenas transforma o resultado em texto.
+
+5
+00:00:48,000 --> 00:01:00,000
+protect recebe o aplicativo, a chave pública e a licença. Ele prepara uma nova saída com a licença incorporada.
+
+6
+00:01:00,000 --> 00:01:12,000
+inspect valida a estrutura e rejeita alterações de código por relocação. placement calcula onde anexar a imagem de proteção.
+
+7
+00:01:12,000 --> 00:01:24,000
+O protetor confere tamanho, magic, versão, assinatura e coerência das datas. Uma falha interrompe a construção.
+
+8
+00:01:24,000 --> 00:01:36,000
+Antes de usar protect, o build do ELFheim monta as rotinas. protect copia esses bytes para montar a imagem a ser injetada.
+
+9
+00:01:36,000 --> 00:01:48,000
+O bootstrap inclui a autenticação inicial. O segundo estágio reúne as verificações periódicas. Aqui apenas empacotamos essas rotinas.
+
+10
+00:01:48,000 --> 00:02:00,000
+protect gera x1 e um par RSA temporário. Esse par é diferente do par do desenvolvedor que emitiu a licença.
+
+11
+00:02:00,000 --> 00:02:12,000
+O protetor registra os segmentos de código originais e anexa a licença. O cabeçalho guardará os offsets desses dados.
+
+12
+00:02:12,000 --> 00:02:24,000
+Cada chave é dividida, embaralhada e mascarada com x1. As tabelas permitem sua reconstrução pelas rotinas incorporadas.
+
+13
+00:02:24,000 --> 00:02:36,000
+O cabeçalho recebe x1 e os parâmetros. O protetor grava o hash da chave de integridade e mascara quatro strings usadas pelo runtime.
+
+14
+00:02:36,000 --> 00:02:48,000
+A imagem é anexada ao final do ELF. Um program header passa a descrevê-la como carregável e o entry point é redirecionado.
+
+15
+00:02:48,000 --> 00:03:00,000
+Antes de cifrar, o protetor calcula a representação esperada da memória. Não inicia o aplicativo: usa os bytes e o layout do arquivo.
+
+16
+00:03:00,000 --> 00:03:12,000
+crypt cifra do início do segundo estágio até o fim da imagem. Inclui monitor, validador, licença e fragmentos das chaves.
+
+17
+00:03:12,000 --> 00:03:24,000
+A assinatura de disco é calculada depois da cifra. Em seguida, as assinaturas de disco e de memória são gravadas em seus espaços.
+
+18
+00:03:24,000 --> 00:03:36,000
+O CLI grava a saída com permissão 0755. A chave privada do desenvolvedor e a chave privada temporária não fazem parte do arquivo.
+
+19
+00:03:36,000 --> 00:03:48,000
+A licença comprova a emissão. As assinaturas registram integridade. A ofuscação dificulta a análise das rotinas acrescentadas.

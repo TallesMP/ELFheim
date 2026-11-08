@@ -1,0 +1,147 @@
+1
+00:00:00,300 --> 00:00:06,391
+Este é o aplicativo original. O ELFheim acrescenta um pacote de proteção ao arquivo.
+
+2
+00:00:06,641 --> 00:00:13,011
+Vamos construir esse pacote, das chaves às rotinas injetadas. Sem executar o resultado.
+
+3
+00:00:13,967 --> 00:00:20,397
+Primeiro, geramos um par de chaves RSA de dois mil e quarenta e oito bits usando OpenSSL.
+
+4
+00:00:20,647 --> 00:00:28,620
+Neste projeto não existe um comando gen-key. A chave privada fica com o emissor. A pública acompanha a proteção.
+
+5
+00:00:29,592 --> 00:00:37,821
+O comando gen-license organiza usuário, produto e datas em trinta e quatro bytes, com uma identificação e uma versão.
+
+6
+00:00:38,071 --> 00:00:43,987
+A chave privada assina esses dados. A assinatura tem duzentos e cinquenta e seis bytes.
+
+7
+00:00:44,237 --> 00:00:52,134
+Juntamos as duas partes e convertemos para Base64. Isso é uma representação em texto, não uma cifra.
+
+8
+00:00:53,092 --> 00:00:58,616
+Agora entram três coisas: o aplicativo, a licença e a chave pública do emissor.
+
+9
+00:00:58,866 --> 00:01:07,775
+O protetor confere a estrutura do ELF, a assinatura da licença e a coerência das datas. Se alguma checagem falhar, ele para.
+
+10
+00:01:08,025 --> 00:01:12,065
+Nesta etapa, ele não compara a validade com o relógio atual.
+
+11
+00:01:13,050 --> 00:01:17,980
+As rotinas de segurança são escritas em assembly de sessenta e quatro bits.
+
+12
+00:01:18,230 --> 00:01:26,843
+Elas são montadas durante a compilação do ELFheim. O CLI já carrega esse pacote de bytes, chamado stub.
+
+13
+00:01:27,093 --> 00:01:32,071
+Protect copia o pacote. Não precisa compilar as rotinas novamente.
+
+14
+00:01:33,050 --> 00:01:39,834
+Na frente fica o bootstrap: a entrada, a autenticação inicial e as rotinas criptográficas.
+
+15
+00:01:40,084 --> 00:01:47,134
+Depois vem o segundo estágio, com validador, monitoramento, anti-tamper e detecção de depuradores.
+
+16
+00:01:47,384 --> 00:01:54,583
+Estamos apenas incorporando essas rotinas ao arquivo. Ainda não há uma thread de monitoramento em execução.
+
+17
+00:01:55,550 --> 00:02:03,388
+O protetor sorteia trinta e dois bytes, chamados xis um, e cria outro par RSA, exclusivo para integridade.
+
+18
+00:02:03,638 --> 00:02:11,802
+Não confunda esse par com o do emissor da licença. A privada temporária assina a integridade e não é gravada no executável.
+
+19
+00:02:12,052 --> 00:02:16,941
+A licença e os descritores das regiões de código são anexados ao pacote.
+
+20
+00:02:17,925 --> 00:02:23,525
+As duas chaves públicas são fragmentadas, embaralhadas e mascaradas com xis um.
+
+21
+00:02:23,775 --> 00:02:31,659
+Tabelas codificadas registram como remontá-las. O cabeçalho recebe offsets e o hash da chave pública de integridade.
+
+22
+00:02:31,909 --> 00:02:39,141
+Algumas strings também são mascaradas. Isso dificulta a leitura, mas não cria um segredo fora do arquivo.
+
+23
+00:02:40,092 --> 00:02:45,476
+A imagem pronta é anexada ao final do ELF, respeitando o alinhamento de página.
+
+24
+00:02:45,725 --> 00:02:52,610
+Um program header muda de PT_NOTE para PT_LOAD, descrevendo o novo segmento como legível e executável.
+
+25
+00:02:52,860 --> 00:03:01,324
+O endereço de entrada passa a apontar para o bootstrap. O endereço antigo é guardado. O código original não é reescrito.
+
+26
+00:03:02,300 --> 00:03:08,050
+Antes da cifra externa, o protetor calcula o hash da representação esperada na memória.
+
+27
+00:03:08,300 --> 00:03:15,937
+Entram xis um, as regiões executáveis originais e a imagem acrescentada. A chave temporária assina esse hash.
+
+28
+00:03:16,187 --> 00:03:23,375
+Os espaços das duas assinaturas contam como zeros. Assim, uma assinatura não precisa incluir a si mesma.
+
+29
+00:03:24,342 --> 00:03:28,166
+Xis um e o hash do prefixo do arquivo derivam a chave da cifra.
+
+30
+00:03:28,416 --> 00:03:37,269
+Uma sequência gerada com SHA duzentos e cinquenta e seis é combinada por XOR com o segundo estágio e os dados anexados.
+
+31
+00:03:37,519 --> 00:03:46,320
+Veja o limite: o aplicativo original e o bootstrap continuam em claro. O material para derivar a chave também está no arquivo.
+
+32
+00:03:47,300 --> 00:03:54,211
+Agora o protetor calcula o hash do arquivo já cifrado, novamente com os espaços das assinaturas zerados.
+
+33
+00:03:54,461 --> 00:04:00,031
+Ele assina essa referência de disco e grava as duas assinaturas nos espaços reservados.
+
+34
+00:04:00,281 --> 00:04:05,524
+São duas referências: memória antes da cifra externa, e disco depois dela.
+
+35
+00:04:06,508 --> 00:04:14,998
+O resultado é gravado como um novo executável: código original, bootstrap e uma região cifrada com as rotinas e os dados.
+
+36
+00:04:15,248 --> 00:04:25,181
+Nenhuma das chaves privadas vai junto. A licença registra a emissão; as assinaturas registram integridade; a ofuscação dificulta a análise.
+
+37
+00:04:25,431 --> 00:04:30,105
+A construção termina aqui. Não executamos o aplicativo protegido.
